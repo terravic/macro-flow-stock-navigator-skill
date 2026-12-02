@@ -169,7 +169,7 @@ macro-flow-stock-navigator-skill/
 - Execution speed: End-to-end CLI analysis must complete in under 15 seconds.
 
 ### 4.3 Environment & System Portability
-- Platform Independence: Operates in any standard Python 3.10+ Linux or macOS environment with zero proprietary infrastructure dependencies.
+- Platform Independence: Operates in any standard Python 3.13+ Linux or macOS environment with zero proprietary infrastructure dependencies.
 - Portable Path Hierarchy: Uses relative workspace pathing throughout configuration, scripts, and documentation (`./`).
 - Standardized Output Formatting: Generates clean, standard ASCII and Unicode text formatting across Markdown, JSON, and Web UI HTML interfaces without decorative embellishments or marketing hyperbole.
 
