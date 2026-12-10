@@ -1,6 +1,6 @@
 # Stock Archetype Taxonomy & Sensitivity Weights
 
-Stocks do not react uniformly to macroeconomic forces. The **Macro Flow Stock Navigator** categorizes equities into 5 archetypes, each mapped with specific sensitivity weights across the 8 macro indicators.
+Stocks do not react uniformly to macroeconomic forces. The **Macro Flow Stock Navigator** categorizes equities into 5 archetypes, each mapped with specific sensitivity weights across the 14 macro indicators.
 
 ---
 

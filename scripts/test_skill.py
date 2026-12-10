@@ -8,6 +8,13 @@ import os
 import pytest
 
 def main():
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
     print("=" * 75)
     print("[INFO] RUNNING COMPREHENSIVE SKILL TEST SUITE")
     print("=" * 75)

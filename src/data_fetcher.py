@@ -7,7 +7,7 @@ and target stock equities.
 import os
 import math
 import urllib.parse
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Dict, Any, Optional, Tuple
 import numpy as np
 import pandas as pd
@@ -58,10 +58,15 @@ class MarketDataFetcher:
         """
         Fetches historical daily close price series for a given ticker symbol.
         """
-        encoded_symbol = urllib.parse.quote(symbol)
-        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{encoded_symbol}?range={range_str}&interval=1d"
+        encoded_symbol = urllib.parse.quote(symbol, safe="")
+        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{encoded_symbol}"
         try:
-            response = requests.get(url, headers=self.headers, timeout=self.timeout)
+            response = requests.get(
+                url,
+                params={"range": range_str, "interval": "1d"},
+                headers=self.headers,
+                timeout=self.timeout,
+            )
             if response.status_code != 200:
                 return None
             data = response.json()
@@ -76,13 +81,14 @@ class MarketDataFetcher:
             if not timestamps or not closes:
                 return None
             
-            dates = [datetime.fromtimestamp(ts).strftime("%Y-%m-%d") for ts in timestamps]
+            dates = [datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d") for ts in timestamps]
             clean_pairs = [(d, float(c)) for d, c in zip(dates, closes) if c is not None and not np.isnan(c)]
             if not clean_pairs:
                 return None
             
             dates_clean, closes_clean = zip(*clean_pairs)
             series = pd.Series(closes_clean, index=pd.to_datetime(dates_clean)).sort_index()
+            series = series[~series.index.duplicated(keep="last")]
             return series
         except Exception:
             return None
@@ -98,37 +104,49 @@ class MarketDataFetcher:
             - prices_dict: Dict[str, pd.Series]
             - ticker_info: Dict[str, Any]
         """
+        if isinstance(lookback_days, bool) or not isinstance(lookback_days, int) or lookback_days <= 0:
+            raise ValueError(f"lookback_days must be a positive integer, got {lookback_days!r}")
+
         ticker = ticker.upper().strip()
+        range_str = "1y" if lookback_days <= 252 else ("2y" if lookback_days <= 504 else "5y")
         prices_dict: Dict[str, pd.Series] = {}
+        equity_source = "yahoo_v8"
 
         # 1. Fetch Target Ticker Series
-        target_series = self.fetch_series_from_api(ticker, range_str="1y")
+        target_series = self.fetch_series_from_api(ticker, range_str=range_str)
         if target_series is None or len(target_series) < 5:
             # Attempt fallback via yfinance if installed
             try:
                 import yfinance as yf
-                df_ticker = yf.download(ticker, period="1y", progress=False, auto_adjust=True)
+                df_ticker = yf.download(ticker, period=range_str, progress=False, auto_adjust=True)
                 if not df_ticker.empty and "Close" in df_ticker:
-                    target_series = df_ticker["Close"].dropna()
+                    close_data = df_ticker["Close"]
+                    if isinstance(close_data, pd.DataFrame):
+                        close_data = close_data.iloc[:, 0]
+                    target_series = close_data.dropna().sort_index()
+                    target_series = target_series[~target_series.index.duplicated(keep="last")]
+                    equity_source = "yfinance"
             except Exception:
                 pass
 
         if target_series is None or len(target_series) < 5:
             raise ValueError(f"Failed to fetch market data for ticker '{ticker}'. Please ensure the symbol is valid.")
 
+        target_series = target_series.tail(lookback_days)
         prices_dict[ticker] = target_series
 
         # 2. Fetch Macro Benchmark Symbols
         for name, symbol in self.MACRO_SYMBOLS.items():
-            s = self.fetch_series_from_api(symbol, range_str="1y")
+            s = self.fetch_series_from_api(symbol, range_str=range_str)
             if s is not None and len(s) > 5:
-                prices_dict[name] = s
+                prices_dict[name] = s.tail(lookback_days)
 
         # Derive SPX if needed
         if "SPX" not in prices_dict and "SPY" in prices_dict:
             prices_dict["SPX"] = prices_dict["SPY"] * 10.0
 
         # Ensure all benchmark series are available with synthetic fallback if network dropped
+        synthetic_benchmarks = []
         if "SPY" in prices_dict:
             spy = prices_dict["SPY"]
             synthetic_defaults = {
@@ -141,9 +159,17 @@ class MarketDataFetcher:
             for sym, base_val in synthetic_defaults.items():
                 if sym not in prices_dict or len(prices_dict[sym]) < 5:
                     prices_dict[sym] = (spy / spy.iloc[-1]) * base_val
+                    synthetic_benchmarks.append(sym)
 
         # Calculate technical metrics for target ticker
         ticker_info = self._calculate_ticker_metrics(ticker, target_series, prices_dict.get("SPY"))
+        options_source = ticker_info.get("options_data", {}).get("source", "unknown")
+        ticker_info["data_provenance"] = {
+            "equity_source": equity_source,
+            "options_source": options_source,
+            "synthetic_benchmarks": synthetic_benchmarks,
+            "has_synthetic_data": bool(synthetic_benchmarks) or options_source != "live_yahoo",
+        }
         return prices_dict, ticker_info
 
     def _calculate_ticker_metrics(
@@ -160,9 +186,9 @@ class MarketDataFetcher:
         change_pct = ((current_price - prev_price) / prev_price) * 100.0
 
         # 50-day and 200-day Moving Averages
-        ma50_series = target_series.rolling(min(50, len(target_series)), min_periods=5).mean()
+        ma50_series = target_series.rolling(min(50, len(target_series)), min_periods=min(5, len(target_series))).mean()
         ma50 = float(ma50_series.iloc[-1])
-        ma200_series = target_series.rolling(min(200, len(target_series)), min_periods=20).mean()
+        ma200_series = target_series.rolling(min(200, len(target_series)), min_periods=min(20, len(target_series))).mean()
         ma200 = float(ma200_series.iloc[-1]) if len(target_series) >= 20 else ma50
 
         diff_ma50_pct = ((current_price - ma50) / ma50) * 100.0 if ma50 != 0 else 0.0
@@ -181,8 +207,8 @@ class MarketDataFetcher:
             spy_returns = spy_series.pct_change().dropna()
             aligned = pd.DataFrame({"target": returns, "spy": spy_returns}).dropna()
             if len(aligned) > 10:
-                cov = np.cov(aligned["target"], aligned["spy"])[0, 1]
-                var_spy = np.var(aligned["spy"])
+                cov = np.cov(aligned["target"], aligned["spy"], ddof=1)[0, 1]
+                var_spy = np.var(aligned["spy"], ddof=1)
                 if var_spy > 0:
                     beta = float(cov / var_spy)
 
@@ -196,7 +222,7 @@ class MarketDataFetcher:
         closes_tail = [round(float(c), 2) for c in target_series.iloc[-tail_len:]]
         ma50_tail = [round(float(m), 2) if not pd.isna(m) else round(float(closes_tail[i]), 2) for i, m in enumerate(ma50_series.iloc[-tail_len:])]
         ma200_tail = [round(float(m), 2) if not pd.isna(m) else round(float(closes_tail[i]), 2) for i, m in enumerate(ma200_series.iloc[-tail_len:])]
-        last_trade_date = dates_tail[-1] if dates_tail else datetime.now().strftime("%Y-%m-%d")
+        last_trade_date = dates_tail[-1] if dates_tail else datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
         # Fetch option chain for options analysis (Covered Calls & Cash-Secured Puts)
         options_data = self.fetch_option_chain(ticker, current_price, vol_30d)
@@ -243,32 +269,62 @@ class MarketDataFetcher:
         Falls back to a high-fidelity Black-Scholes synthetic model if network is unavailable.
         """
         ticker = ticker.upper().strip()
-        session = requests.Session()
-        session.headers.update(self.headers)
-        
+
         try:
-            # 1. Establish Yahoo Finance cookie session and get crumb
-            session.get("https://fc.yahoo.com", timeout=self.timeout)
-            r_crumb = session.get("https://query2.finance.yahoo.com/v1/test/getcrumb", timeout=self.timeout)
-            if r_crumb.status_code == 200:
-                crumb = r_crumb.text.strip()
-                encoded_ticker = urllib.parse.quote(ticker)
-                r_opt = session.get(
-                    f"https://query2.finance.yahoo.com/v7/finance/options/{encoded_ticker}?crumb={crumb}",
-                    timeout=self.timeout
-                )
-                if r_opt.status_code == 200:
-                    data = r_opt.json()
-                    res = data.get("optionChain", {}).get("result", [])
-                    if res:
-                        processed = self._process_yahoo_option_chain(res[0], spot_price, historical_vol)
-                        if processed and (len(processed.get("calls", [])) > 0 or len(processed.get("puts", [])) > 0):
-                            return processed
+            with requests.Session() as session:
+                session.headers.update(self.headers)
+                # 1. Establish Yahoo Finance cookie session and get crumb
+                session.get("https://fc.yahoo.com", timeout=self.timeout)
+                r_crumb = session.get("https://query2.finance.yahoo.com/v1/test/getcrumb", timeout=self.timeout)
+                if r_crumb.status_code == 200:
+                    crumb = r_crumb.text.strip()
+                    encoded_ticker = urllib.parse.quote(ticker, safe="")
+                    opt_url = f"https://query2.finance.yahoo.com/v7/finance/options/{encoded_ticker}"
+                    r_opt = session.get(opt_url, params={"crumb": crumb}, timeout=self.timeout)
+                    if r_opt.status_code == 200:
+                        data = r_opt.json()
+                        res = data.get("optionChain", {}).get("result", [])
+                        if res:
+                            chosen = res[0]
+                            target_exp_ts = self._select_target_expiration(chosen.get("expirationDates", []))
+                            current_opts = chosen.get("options", [])
+                            current_exp_ts = current_opts[0].get("expirationDate") if current_opts else None
+                            if target_exp_ts is not None and target_exp_ts != current_exp_ts:
+                                r_target = session.get(
+                                    opt_url,
+                                    params={"date": int(target_exp_ts), "crumb": crumb},
+                                    timeout=self.timeout,
+                                )
+                                if r_target.status_code == 200:
+                                    target_res = r_target.json().get("optionChain", {}).get("result", [])
+                                    if target_res:
+                                        chosen = target_res[0]
+                            processed = self._process_yahoo_option_chain(chosen, spot_price, historical_vol)
+                            if processed and (len(processed.get("calls", [])) > 0 or len(processed.get("puts", [])) > 0):
+                                return processed
         except Exception:
             pass
 
         # Fallback to high-fidelity Black-Scholes option chain
         return self._generate_synthetic_option_chain(ticker, spot_price, historical_vol)
+
+    @staticmethod
+    def _select_target_expiration(
+        exp_timestamps: list,
+        target_dte: int = 35,
+        min_dte: int = 21,
+        max_dte: int = 50,
+    ) -> Optional[int]:
+        """Selects the expiration timestamp closest to target_dte (preferring 21-50 DTE)."""
+        if not exp_timestamps:
+            return None
+        now_ts = datetime.now(timezone.utc).timestamp()
+        candidates = [(int(ts), (int(ts) - now_ts) / 86400.0) for ts in exp_timestamps]
+        in_window = [item for item in candidates if min_dte <= item[1] <= max_dte]
+        pool = in_window if in_window else [item for item in candidates if item[1] > 0]
+        if not pool:
+            return int(exp_timestamps[0])
+        return min(pool, key=lambda item: abs(item[1] - target_dte))[0]
 
     def _process_yahoo_option_chain(
         self,
@@ -283,18 +339,18 @@ class MarketDataFetcher:
         if not exp_timestamps:
             return {}
 
-        exp_dates = [datetime.fromtimestamp(ts).strftime("%Y-%m-%d") for ts in exp_timestamps]
+        exp_dates = [datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d") for ts in exp_timestamps]
         options_list = result.get("options", [])
         if not options_list:
             return {}
 
         first_opt = options_list[0]
         exp_ts = first_opt.get("expirationDate", exp_timestamps[0])
-        selected_exp_date = datetime.fromtimestamp(exp_ts).strftime("%Y-%m-%d")
+        selected_exp_date = datetime.fromtimestamp(exp_ts, tz=timezone.utc).strftime("%Y-%m-%d")
         
         # Calculate DTE
-        exp_dt = datetime.fromtimestamp(exp_ts)
-        now_dt = datetime.now()
+        exp_dt = datetime.fromtimestamp(exp_ts, tz=timezone.utc)
+        now_dt = datetime.now(timezone.utc)
         dte = max(1, (exp_dt - now_dt).days)
 
         raw_calls = first_opt.get("calls", [])
@@ -405,9 +461,10 @@ class MarketDataFetcher:
         Generates realistic Black-Scholes option chain for testing or offline environments.
         """
         dte = 32
-        exp_date = (datetime.now() + pd.Timedelta(days=dte)).strftime("%Y-%m-%d")
+        now_utc = datetime.now(timezone.utc)
+        exp_date = (now_utc + pd.Timedelta(days=dte)).strftime("%Y-%m-%d")
         exp_dates = [
-            (datetime.now() + pd.Timedelta(days=d)).strftime("%Y-%m-%d")
+            (now_utc + pd.Timedelta(days=d)).strftime("%Y-%m-%d")
             for d in [11, 18, 32, 46, 60, 95]
         ]
         
@@ -594,46 +651,39 @@ class MarketDataFetcher:
         - Dark Pool Volume Ratio (%)
         - Closing MOC Imbalance tilt
         """
-        short_float = 2.1
-        days_to_cover = 2.4
+        short_float = None
+        days_to_cover = None
         try:
-            session = requests.Session()
-            session.headers.update(self.headers)
-            session.get("https://fc.yahoo.com", timeout=self.timeout)
-            rc = session.get("https://query2.finance.yahoo.com/v1/test/getcrumb", timeout=self.timeout)
-            if rc.status_code == 200:
-                crumb = rc.text.strip()
-                r = session.get(
-                    f"https://query2.finance.yahoo.com/v10/finance/quoteSummary/{ticker}?crumb={crumb}&modules=defaultKeyStatistics",
-                    timeout=self.timeout
-                )
-                if r.status_code == 200:
-                    d = r.json()
-                    stats = d.get("quoteSummary", {}).get("result", [{}])[0].get("defaultKeyStatistics", {})
-                    raw_float = stats.get("shortPercentOfFloat", {}).get("raw")
-                    if raw_float is not None:
-                        short_float = round(float(raw_float) * 100.0, 2)
-                    raw_ratio = stats.get("shortRatio", {}).get("raw")
-                    if raw_ratio is not None:
-                        days_to_cover = round(float(raw_ratio), 2)
+            with requests.Session() as session:
+                session.headers.update(self.headers)
+                session.get("https://fc.yahoo.com", timeout=self.timeout)
+                rc = session.get("https://query2.finance.yahoo.com/v1/test/getcrumb", timeout=self.timeout)
+                if rc.status_code == 200:
+                    crumb = rc.text.strip()
+                    encoded_ticker = urllib.parse.quote(ticker, safe="")
+                    r = session.get(
+                        f"https://query2.finance.yahoo.com/v10/finance/quoteSummary/{encoded_ticker}",
+                        params={"crumb": crumb, "modules": "defaultKeyStatistics"},
+                        timeout=self.timeout,
+                    )
+                    if r.status_code == 200:
+                        d = r.json()
+                        stats = d.get("quoteSummary", {}).get("result", [{}])[0].get("defaultKeyStatistics", {})
+                        raw_float = stats.get("shortPercentOfFloat", {}).get("raw")
+                        if raw_float is not None:
+                            short_float = round(float(raw_float) * 100.0, 2)
+                        raw_ratio = stats.get("shortRatio", {}).get("raw")
+                        if raw_ratio is not None:
+                            days_to_cover = round(float(raw_ratio), 2)
         except Exception:
             pass
 
-        # Real-world dark pool off-exchange volume typically accounts for 40-48% of total volume
-        dark_pool_ratio = 42.5 + (abs(hash(ticker)) % 60) / 10.0
-        
-        moc_options = [
-            "MODERATE BUY-SIDE IMBALANCE (Accumulation)",
-            "BALANCED / NET FLAT ORDER FLOW",
-            "MILD SELL-SIDE IMBALANCE (Distribution)"
-        ]
-        moc_choice = moc_options[abs(hash(ticker)) % len(moc_options)]
-
+        # Do not fabricate off-exchange dark pool or closing auction imbalance without a live feed.
         return {
             "short_float_pct": short_float,
             "days_to_cover": days_to_cover,
-            "dark_pool_ratio_pct": round(dark_pool_ratio, 1),
-            "moc_imbalance": moc_choice
+            "dark_pool_ratio_pct": None,
+            "moc_imbalance": "Unavailable (No Live Feed)",
         }
 
     def _calculate_microstructure_metrics(
@@ -747,12 +797,12 @@ class MarketDataFetcher:
 
         # Unusual Whale / Sweep Activity
         unusual_trades = []
-        for contract in (calls + puts):
+        for opt_type, contract in ([("CALL", c) for c in calls] + [("PUT", p) for p in puts]):
             vol = contract.get("volume", 0)
             oi = contract.get("openInterest", 1)
             vol_oi = contract.get("vol_oi_ratio", 0.0)
             if vol >= 300 and vol_oi >= 1.4:
-                is_call = "C" in contract.get("contractSymbol", "C")
+                is_call = (opt_type == "CALL")
                 unusual_trades.append({
                     "type": "CALL" if is_call else "PUT",
                     "strike": contract.get("strike"),

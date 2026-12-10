@@ -57,7 +57,7 @@ STOCK_ARCHETYPES = {
             "SPX_GDP": -0.5,    # Moderate valuation sensitivity
             "COPX_GLD": 1.0,    # Physical expansion confirmation
             "HYG_LQD": 1.5,     # Corporate credit liquidity
-            "TIP_IEF": -1.5,    # Sensitive to rising real rates/discount factor
+            "TIP_IEF": 1.5,     # Rising TIP/IEF = falling real yields / reflation support for tech multiples
             "VIX9D_VIX": -1.5,  # Dragged down by acute volatility curve inversion
             "XBI_XLV": 1.0,     # Tech/innovation venture risk appetite
             "PKG_SPY": 0.5,     # General physical commerce pulse
@@ -79,7 +79,7 @@ STOCK_ARCHETYPES = {
             "SPX_GDP": -1.0,    # Sensitive to broader equity multiple contraction
             "COPX_GLD": 1.5,    # Bullish on industrial risk expansion
             "HYG_LQD": 2.5,     # Essential: High yield credit spreads must stay tight
-            "TIP_IEF": -2.5,    # Severely crushed by higher real discount rates
+            "TIP_IEF": 2.5,     # Rising TIP/IEF = falling real yields / easing real cost of capital for growth
             "VIX9D_VIX": -2.5,  # High vulnerability to sudden panic inversions
             "XBI_XLV": 2.0,     # Strong correlation with biotech speculative venture appetite
             "PKG_SPY": 1.0,     # Economic velocity confirmation
@@ -101,7 +101,7 @@ STOCK_ARCHETYPES = {
             "SPX_GDP": -0.5,    # Valuation drag
             "COPX_GLD": 2.5,    # Core driver: Dr. Copper leads industrial capex
             "HYG_LQD": 1.5,     # Corporate credit access for heavy equipment/capex
-            "TIP_IEF": -0.5,    # Moderate real rate sensitivity
+            "TIP_IEF": 0.5,     # Moderate pricing-power benefit when inflation breakevens rise
             "VIX9D_VIX": -1.5,  # Short-term market disruption drag
             "XBI_XLV": 0.0,     # Independent of clinical health
             "PKG_SPY": 2.5,     # Crucial physical shipping/box volume confirmation
@@ -123,7 +123,7 @@ STOCK_ARCHETYPES = {
             "SPX_GDP": -0.5,    # Valuation consideration
             "COPX_GLD": -1.0,   # Relative outperformance when industrial growth wanes
             "HYG_LQD": -1.0,    # Flight to quality favors defensives
-            "TIP_IEF": 1.0,     # Capital preservation holds steady
+            "TIP_IEF": -1.0,    # Defensives hold up relatively better when real yields tighten (TIP/IEF falls)
             "VIX9D_VIX": 0.5,   # Relatively insulated from short-term volatility shocks
             "XBI_XLV": -1.5,    # Favors mature cash-flow pharma (XLV) over risky biotech
             "PKG_SPY": -0.5,    # Stable consumer staples remain resilient

@@ -316,6 +316,15 @@ class AlignmentDecisionEngine:
         if not risk_warnings:
             risk_warnings.append("Macro indicators are balanced; monitor upcoming earnings release and FOMC rate decisions.")
 
+        near_calls = sorted(
+            sorted(calls, key=lambda c: abs(c.get("strike", 0.0) - price))[:15],
+            key=lambda c: c.get("strike", 0.0),
+        )
+        near_puts = sorted(
+            sorted(puts, key=lambda p: abs(p.get("strike", 0.0) - price))[:15],
+            key=lambda p: p.get("strike", 0.0),
+        )
+
         return {
             "strategy": strat_name,
             "tactical_execution": tactical_execution,
@@ -326,8 +335,8 @@ class AlignmentDecisionEngine:
             "options_chain": {
                 "expiration": options_data.get("selected_expiration", ""),
                 "dte": dte,
-                "calls": calls[:15],
-                "puts": puts[:15]
+                "calls": near_calls,
+                "puts": near_puts
             },
             "risk_warnings": risk_warnings
         }
@@ -728,10 +737,10 @@ class AlignmentDecisionEngine:
 
         if composite_score >= 0:
             strike = best_csp.get("strike", round(price * 0.92, 2))
-            premium = best_csp.get("premium", round(price * 0.02, 2))
+            premium = best_csp.get("mid", best_csp.get("lastPrice", 0.0))
             buffer_pct = best_csp.get("otm_pct", 8.0)
             net_cost = best_csp.get("net_cost_basis", round(strike - premium, 2))
-            cash_upfront = int(premium * 100)
+            cash_upfront = int(round(premium * 100))
             ann_roc = best_csp.get("annualized_roc", 18.0)
             directive = f"Sell ${strike:.2f} Put ({selected_dte} DTE)"
             rate_val = ann_roc
@@ -749,11 +758,11 @@ class AlignmentDecisionEngine:
             action_summary = f"Collect ${cash_upfront} upfront cash per contract with downside protection to ${net_cost:.2f}."
         else:
             strike = best_cc.get("strike", round(price * 1.05, 2))
-            premium = best_cc.get("premium", round(price * 0.02, 2))
+            premium = best_cc.get("mid", best_cc.get("lastPrice", 0.0))
             upside_pct = best_cc.get("otm_pct", 5.0)
-            cash_upfront = int(premium * 100)
+            cash_upfront = int(round(premium * 100))
             ann_yield = best_cc.get("yield_unassigned", 18.0)
-            max_profit = int((strike - price + premium) * 100)
+            max_profit = int(round((strike - price + premium) * 100))
             directive = f"Sell ${strike:.2f} Call ({selected_dte} DTE)"
             rate_val = ann_yield
             rate_label = "Annualized Yield"

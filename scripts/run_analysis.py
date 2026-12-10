@@ -6,6 +6,8 @@ Markdown dashboard or structured JSON.
 
 import sys
 import os
+import re
+import math
 import argparse
 import json
 
@@ -17,6 +19,19 @@ from src.indicators import MacroIndicatorCalculator
 from src.decision_engine import AlignmentDecisionEngine
 from src.renderer import DashboardRenderer
 from src.config import DEFAULT_NOMINAL_GDP_TRILLIONS
+
+_TICKER_RE = re.compile(r"[A-Z0-9^._=-]{1,16}")
+
+
+def _configure_utf8_stdio() -> None:
+    """Reconfigures stdout/stderr to UTF-8 so Unicode symbols never crash on cp1252/cp437."""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
 
 def run_navigator(
     ticker: str = "GOOG",
@@ -30,7 +45,20 @@ def run_navigator(
     """
     Executes the macro alignment workflow and returns rendered output.
     """
-    ticker = ticker.upper().strip()
+    ticker = (ticker or "").upper().strip()
+    if not ticker or not _TICKER_RE.fullmatch(ticker):
+        raise ValueError(f"Invalid --ticker value: {ticker!r}")
+    if isinstance(lookback_days, bool) or not isinstance(lookback_days, int) or lookback_days <= 0:
+        raise ValueError(f"--lookback must be a positive integer, got {lookback_days!r}")
+    if not math.isfinite(nominal_gdp) or nominal_gdp <= 0:
+        raise ValueError(f"--gdp must be a finite positive number, got {nominal_gdp!r}")
+    if isinstance(shares_held, bool) or not isinstance(shares_held, int) or shares_held < 0:
+        raise ValueError(f"--shares must be an integer >= 0, got {shares_held!r}")
+    if not math.isfinite(cash_available) or cash_available < 0:
+        raise ValueError(f"--cash must be a finite number >= 0, got {cash_available!r}")
+    if output_file is not None and not str(output_file).strip():
+        raise ValueError("--output path must not be empty")
+
     fetcher = MarketDataFetcher()
     
     # 1. Fetch Real-Time Market & Ticker Time Series
@@ -39,7 +67,7 @@ def run_navigator(
         lookback_days=lookback_days
     )
 
-    # 2. Compute 8 Core Macro Indicators
+    # 2. Compute 14 Core Macro Indicators
     indicators = MacroIndicatorCalculator.compute_all_indicators(
         price_data=prices_dict,
         nominal_gdp=nominal_gdp
@@ -56,7 +84,9 @@ def run_navigator(
         rendered = DashboardRenderer.render_json(
             ticker_info=ticker_info,
             indicators=indicators,
-            decision=decision
+            decision=decision,
+            shares_held=shares_held,
+            cash_available=cash_available
         )
     elif output_format == "html" or output_format == "canvas":
         rendered = DashboardRenderer.render_html(
@@ -83,16 +113,20 @@ def run_navigator(
         )
 
     # 5. Save to file if requested
-    if output_file:
+    if output_file is not None:
         os.makedirs(os.path.dirname(os.path.abspath(output_file)), exist_ok=True)
-        with open(output_file, "w") as f:
+        with open(output_file, "w", encoding="utf-8") as f:
             f.write(rendered)
-        rel_output = os.path.relpath(output_file, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+        try:
+            rel_output = os.path.relpath(output_file, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+        except ValueError:
+            rel_output = os.path.abspath(output_file)
         print(f"[OUTPUT] Output saved to: {rel_output}", file=sys.stderr)
 
     return rendered
 
 def main():
+    _configure_utf8_stdio()
     parser = argparse.ArgumentParser(
         description="Macro Flow Stock Navigator - Real-Time Stock & Macro Decision Engine"
     )
@@ -141,15 +175,19 @@ def main():
 
     args = parser.parse_args()
 
-    output = run_navigator(
-        ticker=args.ticker,
-        lookback_days=args.lookback,
-        output_format=args.format,
-        output_file=args.output,
-        nominal_gdp=args.gdp,
-        shares_held=args.shares,
-        cash_available=args.cash
-    )
+    try:
+        output = run_navigator(
+            ticker=args.ticker,
+            lookback_days=args.lookback,
+            output_format=args.format,
+            output_file=args.output,
+            nominal_gdp=args.gdp,
+            shares_held=args.shares,
+            cash_available=args.cash
+        )
+    except ValueError as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        sys.exit(2)
 
     print(output)
 

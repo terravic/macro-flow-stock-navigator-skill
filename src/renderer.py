@@ -5,12 +5,32 @@ strictly adhering to DESIGN.md specifications.
 """
 
 import hashlib
+import html
 import json
 import os
 import subprocess
 import sys
-from datetime import datetime
-from typing import Dict, Any, List
+from datetime import datetime, timezone
+from typing import Dict, Any, List, Optional
+
+from src import __version__
+
+
+def _esc(val: Any) -> str:
+    """Escapes untrusted text for safe interpolation into HTML text and attributes."""
+    return html.escape("" if val is None else str(val), quote=True)
+
+
+def _safe_json_for_script(obj: Any) -> str:
+    """Serializes JSON safely for embedding inside an HTML <script> block."""
+    return (
+        json.dumps(obj, allow_nan=False)
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
 
 
 def detect_host_system_theme() -> str:
@@ -33,12 +53,11 @@ def detect_host_system_theme() -> str:
         elif sys.platform == "win32":
             import winreg  # type: ignore
 
-            key = winreg.OpenKey(
+            with winreg.OpenKey(
                 winreg.HKEY_CURRENT_USER,
                 r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
-            )
-            val, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
-            winreg.CloseKey(key)
+            ) as key:
+                val, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
             return "light" if int(val) == 1 else "dark"
         else:
             # Linux: check GTK_THEME, gsettings, and kdeglobals
@@ -107,10 +126,10 @@ class DashboardRenderer:
         uoa_list = playbook.get("unusual_activity", [])
         warnings = playbook.get("risk_warnings", [])
         last_trade_date = ticker_info.get(
-            "last_trade_date", datetime.now().strftime("%Y-%m-%d")
+            "last_trade_date", datetime.now(timezone.utc).strftime("%Y-%m-%d")
         )
 
-        timestamp_str = datetime.now().strftime("%Y-%m-%d %H:%M UTC")
+        timestamp_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
         lines = []
 
@@ -315,6 +334,27 @@ class DashboardRenderer:
         # MARKET MICROSTRUCTURE & PRACTITIONER SIGNALS
         # ---------------------------------------------------------
         opt_data = ticker_info.get("options_data", {})
+        data_prov = ticker_info.get("data_provenance", {})
+        synthetic_benchmarks = data_prov.get("synthetic_benchmarks", [])
+        opt_source = opt_data.get("source", "live_yahoo")
+        has_synthetic = bool(data_prov.get("has_synthetic_data", False)) or bool(synthetic_benchmarks) or (opt_source != "live_yahoo")
+        if has_synthetic:
+            notes = []
+            if opt_source != "live_yahoo":
+                notes.append("option chain uses calibrated Black-Scholes fallback")
+            if synthetic_benchmarks:
+                notes.append(f"synthetic benchmark fallback for {', '.join(synthetic_benchmarks)}")
+            lines.append(f"> **Data Provenance Notice (Partial / Synthetic Fallback):** {'; '.join(notes)}.")
+            lines.append("")
+
+        short_float_val = ticker_info.get("short_float_pct")
+        dtc_val = ticker_info.get("days_to_cover")
+        dark_pool_val = ticker_info.get("dark_pool_ratio_pct")
+        short_float_md = f"`{short_float_val:.2f}%`" if short_float_val is not None else "`N/A`"
+        dtc_md = f"`{dtc_val}d`" if dtc_val is not None else "`N/A`"
+        dark_pool_md = f"`{dark_pool_val:.1f}%`" if dark_pool_val is not None else "`N/A (No Live Feed)`"
+        moc_md = ticker_info.get("moc_imbalance") or "Unavailable (No Live Feed)"
+
         lines.append("## 2b. Market Microstructure, Whale Order Flow & Practitioner Signals")
         lines.append("")
         lines.append("| Microstructure Metric | Observed Value | Strategic Interpretation |")
@@ -332,13 +372,13 @@ class DashboardRenderer:
             f"| **Retail 5Δ Call Surge** | `{opt_data.get('lottery_call_ratio', 10.0):.1f}%` | {opt_data.get('lottery_call_signal', 'Normal')} |"
         )
         lines.append(
-            f"| **Short Interest (% Float)** | `{ticker_info.get('short_float_pct', 2.0):.2f}%` | Days to Cover: `{ticker_info.get('days_to_cover', 2.5)}d` |"
+            f"| **Short Interest (% Float)** | {short_float_md} | Days to Cover: {dtc_md} |"
         )
         lines.append(
-            f"| **Dark Pool Volume Share** | `{ticker_info.get('dark_pool_ratio_pct', 43.0):.1f}%` | Real-world off-exchange institutional block execution |"
+            f"| **Dark Pool Volume Share** | {dark_pool_md} | Off-exchange institutional block execution (requires live tape) |"
         )
         lines.append(
-            f"| **Closing MOC Imbalance** | `{ticker_info.get('moc_imbalance', 'Balanced')}` | End-of-day institutional closing auction direction |"
+            f"| **Closing MOC Imbalance** | `{moc_md}` | End-of-day institutional closing auction direction |"
         )
         lines.append("")
 
@@ -465,22 +505,75 @@ class DashboardRenderer:
 
         return "\n".join(lines)
 
+    @staticmethod
+    def _build_portfolio_positioning(
+        price: float,
+        cc_matrix: Dict[str, Any],
+        csp_matrix: Dict[str, Any],
+        shares_held: int = 0,
+        cash_available: float = 0.0,
+    ) -> Optional[Dict[str, Any]]:
+        """Computes tailored contract capacity and projected cashflows for user portfolio inputs."""
+        if shares_held <= 0 and cash_available <= 0:
+            return None
+
+        positioning: Dict[str, Any] = {
+            "shares_held": shares_held,
+            "cash_available": round(float(cash_available), 2),
+        }
+        if shares_held > 0:
+            num_cc = shares_held // 100
+            balanced_cc = cc_matrix.get("balanced", {})
+            mid_cc = float(balanced_cc.get("mid", 0.0))
+            positioning["covered_calls"] = {
+                "contracts": num_cc,
+                "unhedged_shares": shares_held % 100,
+                "recommended_strike": balanced_cc.get("strike"),
+                "estimated_income_dollars": round(mid_cc * 100.0 * num_cc, 2),
+                "annualized_yield_pct": balanced_cc.get("yield_unassigned", 0.0),
+            }
+        if cash_available > 0:
+            balanced_csp = csp_matrix.get("balanced", {})
+            strike = float(balanced_csp.get("strike", price * 0.95))
+            req_per_contract = strike * 100.0
+            num_csp = int(cash_available // req_per_contract) if req_per_contract > 0 else 0
+            mid_csp = float(balanced_csp.get("mid", 0.0))
+            positioning["cash_secured_puts"] = {
+                "contracts": num_csp,
+                "recommended_strike": strike,
+                "collateral_utilized_dollars": round(num_csp * req_per_contract, 2),
+                "unused_cash_dollars": round(cash_available - (num_csp * req_per_contract), 2),
+                "estimated_income_dollars": round(mid_csp * 100.0 * num_csp, 2),
+                "annualized_roc_pct": balanced_csp.get("annualized_roc", 0.0),
+            }
+        return positioning
+
     @classmethod
     def render_json(
         cls,
         ticker_info: Dict[str, Any],
         indicators: Dict[str, Dict[str, Any]],
         decision: Dict[str, Any],
+        shares_held: int = 0,
+        cash_available: float = 0.0,
     ) -> str:
         """
         Builds a structured JSON payload for programmatic consumption.
         """
         system_theme = detect_host_system_theme()
+        playbook = decision.get("options_playbook", {})
+        portfolio = cls._build_portfolio_positioning(
+            price=float(ticker_info.get("current_price", 0.0)),
+            cc_matrix=playbook.get("covered_call_matrix", {}),
+            csp_matrix=playbook.get("cash_secured_put_matrix", {}),
+            shares_held=shares_held,
+            cash_available=cash_available,
+        )
         payload = {
             "metadata": {
                 "skill": "macro-flow-stock-navigator",
-                "version": "2.0.0",
-                "timestamp": datetime.now().isoformat(),
+                "version": __version__,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
                 "system_theme": system_theme,
             },
             "ticker_info": ticker_info,
@@ -495,9 +588,11 @@ class DashboardRenderer:
                 "unified_synthesis": decision.get("unified_synthesis"),
             },
             "macro_indicators": indicators,
-            "options_playbook": decision.get("options_playbook"),
+            "options_playbook": playbook,
         }
-        return json.dumps(payload, indent=2)
+        if portfolio is not None:
+            payload["portfolio_positioning"] = portfolio
+        return json.dumps(payload, indent=2, allow_nan=False)
 
     @classmethod
     def render_html(
@@ -526,7 +621,7 @@ class DashboardRenderer:
         chg_str = f"+{chg:.2f}%" if chg >= 0 else f"{chg:.2f}%"
         chg_class = "state-positive" if chg >= 0 else "state-critical"
         last_trade_date = ticker_info.get(
-            "last_trade_date", datetime.now().strftime("%Y-%m-%d")
+            "last_trade_date", datetime.now(timezone.utc).strftime("%Y-%m-%d")
         )
 
         action_badge = decision.get("signal_badge", "NEUTRAL")
@@ -551,13 +646,31 @@ class DashboardRenderer:
         )
 
         # Compute empirical dataset provenance & validation records
+        data_prov = ticker_info.get("data_provenance", {})
+        synthetic_benchmarks = data_prov.get("synthetic_benchmarks", [])
         options_source = ticker_info.get("options_data", {}).get(
             "source", "live_yahoo"
+        )
+        has_synthetic = (
+            bool(data_prov.get("has_synthetic_data", False))
+            or bool(synthetic_benchmarks)
+            or (options_source != "live_yahoo")
         )
         options_source_label = (
             "Yahoo Finance v7 Live Options Feed"
             if options_source == "live_yahoo"
             else "Black-Scholes Calibrated Model (Offline Fallback)"
+        )
+        prov_badge_class = "trend-neutral" if has_synthetic else "trend-bullish"
+        prov_badge_text = (
+            "PARTIAL / SYNTHETIC FALLBACK"
+            if has_synthetic
+            else "EMPIRICAL DATASET VERIFIED"
+        )
+        chain_explorer_title = (
+            "Live Real-Time Option Chain Explorer"
+            if options_source == "live_yahoo"
+            else "Option Chain Explorer (Calibrated Model Fallback)"
         )
         history_len = len(price_history.get("dates", []))
         total_calls = len(opt_chain.get("calls", []))
@@ -569,12 +682,13 @@ class DashboardRenderer:
             and ind.get("trend_signal") != "Insufficient Data"
         )
         num_indicators = len(indicators)
+        total_nodes = num_indicators + 4
 
         checksum_payload = f"{ticker}:{price}:{last_trade_date}:{decision.get('alignment_score', 0.0)}:{valid_indicators_count}"
         dataset_checksum = hashlib.sha256(checksum_payload.encode("utf-8")).hexdigest()[
             :16
         ]
-        generated_utc = datetime.now().strftime("%Y-%m-%d %H:%M:%S UTC")
+        generated_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
         provenance_data = {
             "dataset_id": f"MFSN-{ticker}-{last_trade_date.replace('-', '')}",
@@ -585,18 +699,21 @@ class DashboardRenderer:
             "options_feed": options_source_label,
             "macro_ratios_validated": f"{valid_indicators_count} / {len(indicators)} Cross-Asset Pairs Verified",
             "contracts_indexed": f"{total_calls} Calls, {total_puts} Puts ({opt_chain.get('expiration', 'Near-Month')} / {opt_chain.get('dte', 30)} DTE)",
+            "has_synthetic_data": has_synthetic,
+            "synthetic_benchmarks": synthetic_benchmarks,
             "system_theme": system_theme,
         }
 
-        # Serialize datasets for JS
-        indicators_json = json.dumps(indicators)
-        history_json = json.dumps(price_history)
-        decision_json = json.dumps(decision)
-        ticker_json = json.dumps(ticker_info)
-        playbook_json = json.dumps(playbook)
-        provenance_json = json.dumps(provenance_data)
+        # Serialize datasets safely for JS <script> embedding
+        indicators_json = _safe_json_for_script(indicators)
+        history_json = _safe_json_for_script(price_history)
+        decision_json = _safe_json_for_script(decision)
+        ticker_json = _safe_json_for_script(ticker_info)
+        playbook_json = _safe_json_for_script(playbook)
+        provenance_json = _safe_json_for_script(provenance_data)
 
         first_ind_key = list(indicators.keys())[0] if indicators else "NDX_SPX"
+        first_ind_key_js = _safe_json_for_script(first_ind_key)
         first_ind = indicators.get(first_ind_key, {})
         first_name = first_ind.get("display_name", first_ind_key)
         first_ratio = first_ind.get("ratio_tickers", first_ind_key)
@@ -625,24 +742,26 @@ class DashboardRenderer:
         validation_rows_html = []
 
         for ind_id, ind in indicators.items():
-            name = ind.get("display_name", ind_id)
-            ratio = ind.get("ratio_tickers", ind_id)
-            val = ind.get("current_value", 0.0)
-            ma50_val = ind.get("ma50", 0.0)
-            diff_ma50 = ind.get("diff_ma50_pct", 0.0)
-            ma_stat = ind.get("ma50_status", "N/A")
-            trend = ind.get("trend_signal", "Flat")
-            meaning = ind.get("market_meaning", "")
+            ind_id_esc = _esc(ind_id)
+            name = _esc(ind.get("display_name", ind_id))
+            ratio = _esc(ind.get("ratio_tickers", ind_id))
+            val = float(ind.get("current_value", 0.0))
+            ma50_val = float(ind.get("ma50", 0.0))
+            diff_ma50 = float(ind.get("diff_ma50_pct", 0.0))
+            ma_stat = _esc(ind.get("ma50_status", "N/A"))
+            trend_raw = str(ind.get("trend_signal", "Flat"))
+            trend = _esc(trend_raw)
+            meaning = _esc(ind.get("market_meaning", ""))
             percentile = float(ind.get("percentile_90d", 50.0))
             slope_pct = float(ind.get("slope_pct", 0.0))
             samples_n = len(ind.get("history", []))
 
             status_class = (
                 "trend-bullish"
-                if "Above" in ma_stat or "Rising" in trend
+                if "Above" in str(ind.get("ma50_status", "")) or "Rising" in trend_raw
                 else (
                     "trend-bearish"
-                    if "Below" in ma_stat or "Falling" in trend
+                    if "Below" in str(ind.get("ma50_status", "")) or "Falling" in trend_raw
                     else "trend-neutral"
                 )
             )
@@ -658,7 +777,7 @@ class DashboardRenderer:
 
             ind_cards_html.append(
                 f"""
-            <div class="bento-pane ind-card" data-trend="{status_class}" data-ind-id="{ind_id}">
+            <div class="bento-pane ind-card" data-trend="{status_class}" data-ind-id="{ind_id_esc}">
                 <div class="pane-header">
                     <div>
                         <h3 class="pane-title-sm">{name}</h3>
@@ -690,7 +809,7 @@ class DashboardRenderer:
                 </div>
                 <div class="pane-footer-row">
                     <span class="font-mono text-muted-xs">n={samples_n}d</span>
-                    <button class="mini-inspect-btn" onclick="switchTab('charts'); selectFocusIndicator('{ind_id}');">
+                    <button class="mini-inspect-btn" onclick="switchTab('charts'); selectFocusIndicator('{ind_id_esc}');">
                         Inspect Series &rarr;
                     </button>
                 </div>
@@ -714,11 +833,11 @@ class DashboardRenderer:
                     <span>Pctl: <b>{percentile:.1f}%</b></span>
                 </div>
                 <div class="chart-container-sm">
-                    <canvas id="chart_{ind_id}"></canvas>
+                    <canvas id="chart_{ind_id_esc}"></canvas>
                 </div>
                 <div class="pane-footer-row">
                     <span class="text-muted-xs truncate-text" title="{meaning}">{meaning}</span>
-                    <button class="mini-inspect-btn" onclick="selectFocusIndicator('{ind_id}'); document.getElementById('focusVisualizerCard').scrollIntoView({{behavior: 'smooth', block: 'nearest'}});">
+                    <button class="mini-inspect-btn" onclick="selectFocusIndicator('{ind_id_esc}'); document.getElementById('focusVisualizerCard').scrollIntoView({{behavior: 'smooth', block: 'nearest'}});">
                         Focus
                     </button>
                 </div>
@@ -729,7 +848,7 @@ class DashboardRenderer:
             is_active_pill = "active" if ind_id == first_ind_key else ""
             macro_pills_html.append(
                 f"""
-            <button class="macro-pill-btn font-mono {is_active_pill}" data-key="{ind_id}" onclick="selectFocusIndicator('{ind_id}')">
+            <button class="macro-pill-btn font-mono {is_active_pill}" data-key="{ind_id_esc}" onclick="selectFocusIndicator('{ind_id_esc}')">
                 {ratio}
             </button>
             """
@@ -740,7 +859,7 @@ class DashboardRenderer:
             validation_rows_html.append(
                 f"""
             <tr>
-                <td class="font-mono"><b>{ind_id}</b></td>
+                <td class="font-mono"><b>{ind_id_esc}</b></td>
                 <td>{name}</td>
                 <td class="font-mono">{ratio}</td>
                 <td class="font-mono">{samples_n} sessions</td>
@@ -831,14 +950,14 @@ class DashboardRenderer:
             uoa_rows_html.append(
                 f"""
             <tr>
-                <td><span class="badge {type_class}">{uoa.get('option_type')}</span></td>
-                <td class="font-mono">{uoa.get('contract', '')}</td>
+                <td><span class="badge {type_class}">{_esc(uoa.get('option_type'))}</span></td>
+                <td class="font-mono">{_esc(uoa.get('contract', ''))}</td>
                 <td class="font-mono">${uoa.get('strike', 0.0):.2f}</td>
                 <td class="font-mono">{uoa.get('volume', 0):,}</td>
                 <td class="font-mono">{uoa.get('open_interest', 0):,}</td>
                 <td class="font-mono state-warning">{uoa.get('vol_oi_ratio', 0.0):.1f}x</td>
                 <td class="font-mono state-nominal">${uoa.get('dollar_flow', 0.0):,.0f}</td>
-                <td>{uoa.get('sentiment', '')}</td>
+                <td>{_esc(uoa.get('sentiment', ''))}</td>
             </tr>
             """
             )
@@ -931,7 +1050,7 @@ class DashboardRenderer:
         tailwinds_html = (
             "".join(
                 [
-                    f'<div class="force-item"><span class="force-tag font-mono state-positive">{f["ratio"]}</span><div><div class="force-title">{f["indicator"]} <span class="font-mono text-muted-xs">({f["trend"]}, {f.get("impact_score", 0.0):+.2f})</span></div><div class="force-desc">{f["meaning"]}</div></div></div>'
+                    f'<div class="force-item"><span class="force-tag font-mono state-positive">{_esc(f["ratio"])}</span><div><div class="force-title">{_esc(f["indicator"])} <span class="font-mono text-muted-xs">({_esc(f["trend"])}, {f.get("impact_score", 0.0):+.2f})</span></div><div class="force-desc">{_esc(f["meaning"])}</div></div></div>'
                     for f in favorable
                 ]
             )
@@ -942,7 +1061,7 @@ class DashboardRenderer:
         headwinds_html = (
             "".join(
                 [
-                    f'<div class="force-item"><span class="force-tag font-mono state-critical">{h["ratio"]}</span><div><div class="force-title">{h["indicator"]} <span class="font-mono text-muted-xs">({h["trend"]}, {h.get("impact_score", 0.0):+.2f})</span></div><div class="force-desc">{h["meaning"]}</div></div></div>'
+                    f'<div class="force-item"><span class="force-tag font-mono state-critical">{_esc(h["ratio"])}</span><div><div class="force-title">{_esc(h["indicator"])} <span class="font-mono text-muted-xs">({_esc(h["trend"])}, {h.get("impact_score", 0.0):+.2f})</span></div><div class="force-desc">{_esc(h["meaning"])}</div></div></div>'
                     for h in hostile
                 ]
             )
@@ -952,54 +1071,130 @@ class DashboardRenderer:
 
         warnings_html = "".join(
             [
-                f'<div class="rule-row"><span class="font-mono state-warning">[RISK]</span><span>{w}</span></div>'
+                f'<div class="rule-row"><span class="font-mono state-warning">[RISK]</span><span>{_esc(w)}</span></div>'
                 for w in warnings
             ]
         )
 
+        # Optional Portfolio Positioning Card when --shares or --cash is provided
+        portfolio_pos = cls._build_portfolio_positioning(
+            price=price,
+            cc_matrix=cc_matrix,
+            csp_matrix=csp_matrix,
+            shares_held=shares_held,
+            cash_available=cash_available,
+        )
+        portfolio_section_html = ""
+        if portfolio_pos is not None:
+            pos_cells = []
+            if "covered_calls" in portfolio_pos:
+                cc_pos = portfolio_pos["covered_calls"]
+                pos_cells.append(
+                    f"""<div class="partition-cell">
+                        <div class="label">Shares Held ({shares_held:,})</div>
+                        <div class="val font-mono">{cc_pos['contracts']} CC contract(s) &bull; +${cc_pos['estimated_income_dollars']:,.2f} est. income</div>
+                    </div>"""
+                )
+            if "cash_secured_puts" in portfolio_pos:
+                csp_pos = portfolio_pos["cash_secured_puts"]
+                pos_cells.append(
+                    f"""<div class="partition-cell">
+                        <div class="label">Cash Available (${cash_available:,.2f})</div>
+                        <div class="val font-mono">{csp_pos['contracts']} CSP contract(s) @ ${csp_pos['recommended_strike']:.2f} &bull; +${csp_pos['estimated_income_dollars']:,.2f} est. income</div>
+                    </div>"""
+                )
+            portfolio_section_html = f"""
+        <section class="bento-pane" id="portfolioPositioningSection" aria-label="Portfolio Positioning">
+            <div class="pane-header">
+                <div>
+                    <h2 class="pane-title">Portfolio Positioning &amp; Tailored Options Sizing</h2>
+                    <div class="pane-desc">Personalized contract capacity based on supplied shares held and cash collateral</div>
+                </div>
+            </div>
+            <div class="partition-strip bottom-flush">
+                {''.join(pos_cells)}
+            </div>
+        </section>"""
+
         # Extract Executive Finding Synthesis
         synthesis = decision.get("unified_synthesis", {})
-        traffic_light = synthesis.get("traffic_light", "YELLOW LIGHT")
-        traffic_color = synthesis.get("traffic_color", "#D97706")
+        traffic_light = _esc(synthesis.get("traffic_light", "YELLOW LIGHT"))
+        traffic_color = _esc(synthesis.get("traffic_color", "#D97706"))
         composite_score = float(synthesis.get("composite_score", 0.0))
-        direction_title = synthesis.get("direction_title", "Neutral / Sideways")
-        verdict_headline = synthesis.get("verdict_headline", "Market conditions are balanced.")
+        direction_title = _esc(synthesis.get("direction_title", "Neutral / Sideways"))
+        verdict_headline = _esc(synthesis.get("verdict_headline", "Market conditions are balanced."))
         pillars = synthesis.get("pillars", {})
         p1 = pillars.get("real_economy", {})
         p2 = pillars.get("borrowing_health", {})
         p3 = pillars.get("crowd_mood", {})
         p4 = pillars.get("smart_money", {})
         action_data = synthesis.get("plain_dollar_action", {})
-        action_headline = action_data.get("headline", "Disciplined Positioning")
-        action_directive = action_data.get("directive", "Maintain disciplined posture")
+        action_headline = _esc(action_data.get("headline", "Disciplined Positioning"))
+        action_directive = _esc(action_data.get("directive", "Maintain disciplined posture"))
         action_cash = action_data.get("cash_collected_dollars", 0)
         action_rate_val = action_data.get("rate_val", 0.0)
-        action_rate_label = action_data.get("rate_label", "Annualized Return")
+        action_rate_label = _esc(action_data.get("rate_label", "Annualized Return"))
         action_buffer_val = action_data.get("buffer_val", 0.0)
-        action_buffer_label = action_data.get("buffer_label", "Buffer")
-        action_summary = action_data.get("summary", "")
+        action_buffer_label = _esc(action_data.get("buffer_label", "Buffer"))
+        action_summary = _esc(action_data.get("summary", ""))
 
         # Options Microstructure & Practitioner Fields
         opt_data = ticker_info.get("options_data", {})
-        net_gex_str = opt_data.get("net_gex_formatted", "$0M")
+        net_gex_str = _esc(opt_data.get("net_gex_formatted", "$0M"))
         gamma_flip_str = f"${opt_data.get('gamma_flip_strike', price):.2f}"
-        gamma_regime_str = opt_data.get("gamma_regime", "NEUTRAL")
+        gamma_regime_str = _esc(opt_data.get("gamma_regime", "NEUTRAL"))
         skew_25d_str = f"{opt_data.get('skew_25d', 2.0):+.1f}%"
-        skew_signal_str = opt_data.get("skew_signal", "Balanced")
+        skew_signal_str = _esc(opt_data.get("skew_signal", "Balanced"))
         lottery_ratio_str = f"{opt_data.get('lottery_call_ratio', 10.0):.1f}%"
-        lottery_signal_str = opt_data.get("lottery_call_signal", "Normal Flow")
-        short_float_str = f"{ticker_info.get('short_float_pct', 2.0):.2f}%"
-        days_to_cover_str = f"{ticker_info.get('days_to_cover', 2.5):.1f}d"
-        dark_pool_str = f"{ticker_info.get('dark_pool_ratio_pct', 43.0):.1f}%"
-        moc_imbalance_str = ticker_info.get("moc_imbalance", "Balanced")
+        lottery_signal_str = _esc(opt_data.get("lottery_call_signal", "Normal Flow"))
+        short_float_val = ticker_info.get("short_float_pct")
+        dtc_val = ticker_info.get("days_to_cover")
+        dark_pool_val = ticker_info.get("dark_pool_ratio_pct")
+        short_float_str = f"{short_float_val:.2f}%" if short_float_val is not None else "N/A"
+        days_to_cover_str = f"{dtc_val:.1f}d" if dtc_val is not None else "N/A"
+        dark_pool_str = f"{dark_pool_val:.1f}%" if dark_pool_val is not None else "N/A"
+        moc_imbalance_str = _esc(ticker_info.get("moc_imbalance") or "Unavailable (No Live Feed)")
+
+        ticker_esc = _esc(ticker)
+        last_trade_date_esc = _esc(last_trade_date)
+        action_badge_esc = _esc(action_badge)
+        archetype_key_esc = _esc(archetype_key)
+        archetype_name_esc = _esc(archetype_name)
+        archetype_desc_esc = _esc(archetype_desc)
+        macro_regime_name_esc = _esc(macro_regime.get("name", "Balanced Rotation"))
+        macro_regime_summary_esc = _esc(macro_regime.get("summary", ""))
+        conviction_esc = _esc(decision.get("conviction", "Moderate"))
+        alignment_gauge_esc = _esc(decision.get("alignment_gauge", ""))
+        first_name_esc = _esc(first_name)
+        first_ratio_esc = _esc(first_ratio)
+        first_val_str_esc = _esc(first_val_str)
+        first_pctl_str_esc = _esc(first_pctl_str)
+        first_meaning_esc = _esc(first_meaning)
+        first_trend_esc = _esc(first_trend)
+        tactical_strategy_esc = _esc(tactical.get("strategy", "Neutral Options Overlay"))
+        tactical_rationale_esc = _esc(tactical.get("rationale", ""))
+        tactical_strike_esc = _esc(tactical.get("optimal_strike", "N/A"))
+        tactical_delta_esc = _esc(tactical.get("recommended_delta", "N/A"))
+        tactical_dte_esc = _esc(tactical.get("target_dte", "30-45 DTE"))
+        tactical_yield_esc = _esc(tactical.get("estimated_annualized_yield", "N/A"))
+        tactical_profit_esc = _esc(tactical.get("profit_target", "50% of max"))
+        tactical_stop_esc = _esc(tactical.get("stop_loss_rule", "2x credit"))
+        opt_chain_exp_esc = _esc(opt_chain.get("expiration", "Near-Month"))
+        prov_dataset_id_esc = _esc(provenance_data["dataset_id"])
+        prov_sha_esc = _esc(provenance_data["sha256_prefix"])
+        prov_gen_esc = _esc(provenance_data["generated_utc"])
+        prov_equity_esc = _esc(provenance_data["equity_feed"])
+        prov_options_esc = _esc(provenance_data["options_feed"])
+        prov_macro_esc = _esc(provenance_data["macro_ratios_validated"])
+        prov_contracts_esc = _esc(provenance_data["contracts_indexed"])
 
         html_doc = f"""<!DOCTYPE html>
 <html lang="en" data-theme="{system_theme}" data-theme-mode="system">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <meta name="description" content="Macro Flow Stock Navigator interactive cross-asset regime, options volatility, and structural network dashboard for {ticker}.">
-    <title>Macro Flow Stock Navigator: {ticker}</title>
+    <meta name="description" content="Macro Flow Stock Navigator interactive cross-asset regime, options volatility, and structural network dashboard for {ticker_esc}.">
+    <title>Macro Flow Stock Navigator: {ticker_esc}</title>
     <!-- Typography per DESIGN.md §1: Instrument Serif, DM Sans, IBM Plex Mono -->
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -1993,7 +2188,7 @@ class DashboardRenderer:
         <div class="header-actions">
             <div class="telemetry-status-pill" id="liveTelemetryPill">
                 <span class="status-dot" id="sseStatusDot"></span>
-                <span id="sessionDateBanner">Session: {last_trade_date}</span>
+                <span id="sessionDateBanner">Session: {last_trade_date_esc}</span>
             </div>
             <!-- Three-Icon Theme Selector per DESIGN.md §3 -->
             <div class="theme-segmented-control" role="group" aria-label="Theme Mode Selector">
@@ -2032,7 +2227,7 @@ class DashboardRenderer:
         <section class="executive-bento" aria-label="Executive Ticker Summary">
             <div class="exec-cell">
                 <div class="ticker-profile">
-                    <span id="execTickerSymbol" class="ticker-symbol font-mono">{ticker}</span>
+                    <span id="execTickerSymbol" class="ticker-symbol font-mono">{ticker_esc}</span>
                     <span id="execTickerPrice" class="ticker-price font-mono">${price:.2f}</span>
                     <span id="execTickerChange" class="ticker-change {chg_class} font-mono">{chg_str}</span>
                 </div>
@@ -2040,12 +2235,12 @@ class DashboardRenderer:
             <div class="exec-cell">
                 <span class="cell-label">Macro Signal</span>
                 <span class="cell-value">
-                    <span id="execSignalBadge" class="badge {signal_badge_class}">{action_badge}</span>
+                    <span id="execSignalBadge" class="badge {signal_badge_class}">{action_badge_esc}</span>
                 </span>
             </div>
             <div class="exec-cell">
                 <span class="cell-label">Stock Archetype</span>
-                <span id="execArchetypeName" class="cell-value">{archetype_name}</span>
+                <span id="execArchetypeName" class="cell-value">{archetype_name_esc}</span>
             </div>
             <div class="exec-cell">
                 <span class="cell-label">Macro Alignment</span>
@@ -2053,7 +2248,7 @@ class DashboardRenderer:
             </div>
             <div class="exec-cell">
                 <span class="cell-label">Macro Regime</span>
-                <span id="execRegimeName" class="cell-value">{macro_regime.get('name', 'Balanced Rotation')}</span>
+                <span id="execRegimeName" class="cell-value">{macro_regime_name_esc}</span>
             </div>
             <div class="exec-cell">
                 <span class="cell-label">IV vs 30d RV</span>
@@ -2082,30 +2277,30 @@ class DashboardRenderer:
                 <div class="summary-pillar-cell">
                     <div class="summary-pillar-header">
                         <span class="summary-pillar-name">Real Economy</span>
-                        <span class="summary-pillar-status font-mono" style="color: var(--viz-teal);">{p1.get('status', 'Steady')}</span>
+                        <span class="summary-pillar-status font-mono" style="color: var(--viz-teal);">{_esc(p1.get('status', 'Steady'))}</span>
                     </div>
-                    <div class="summary-pillar-detail">{p1.get('explanation', '')}</div>
+                    <div class="summary-pillar-detail">{_esc(p1.get('explanation', ''))}</div>
                 </div>
                 <div class="summary-pillar-cell">
                     <div class="summary-pillar-header">
                         <span class="summary-pillar-name">Credit Health</span>
-                        <span class="summary-pillar-status font-mono" style="color: var(--viz-indigo);">{p2.get('status', 'Normal')}</span>
+                        <span class="summary-pillar-status font-mono" style="color: var(--viz-indigo);">{_esc(p2.get('status', 'Normal'))}</span>
                     </div>
-                    <div class="summary-pillar-detail">{p2.get('explanation', '')}</div>
+                    <div class="summary-pillar-detail">{_esc(p2.get('explanation', ''))}</div>
                 </div>
                 <div class="summary-pillar-cell">
                     <div class="summary-pillar-header">
                         <span class="summary-pillar-name">Market Sentiment</span>
-                        <span class="summary-pillar-status font-mono" style="color: var(--viz-amber);">{p3.get('status', 'Calm')}</span>
+                        <span class="summary-pillar-status font-mono" style="color: var(--viz-amber);">{_esc(p3.get('status', 'Calm'))}</span>
                     </div>
-                    <div class="summary-pillar-detail">{p3.get('explanation', '')}</div>
+                    <div class="summary-pillar-detail">{_esc(p3.get('explanation', ''))}</div>
                 </div>
                 <div class="summary-pillar-cell">
                     <div class="summary-pillar-header">
                         <span class="summary-pillar-name">Institutional Floor</span>
-                        <span class="summary-pillar-status font-mono" style="color: var(--viz-emerald);">{p4.get('safety_floor', '$0.00')}</span>
+                        <span class="summary-pillar-status font-mono" style="color: var(--viz-emerald);">{_esc(p4.get('safety_floor', '$0.00'))}</span>
                     </div>
-                    <div class="summary-pillar-detail">{p4.get('explanation', '')}</div>
+                    <div class="summary-pillar-detail">{_esc(p4.get('explanation', ''))}</div>
                 </div>
             </div>
             <div class="action-strip">
@@ -2127,7 +2322,7 @@ class DashboardRenderer:
                 </div>
             </div>
             <div class="action-takeaway text-muted-xs font-mono">{action_summary}</div>
-        </section>
+        </section>{portfolio_section_html}
 
         <!-- Navigation Tabs -->
         <nav class="tab-bar" aria-label="Dashboard Sections">
@@ -2148,18 +2343,18 @@ class DashboardRenderer:
                     <div class="pane-header">
                         <div>
                             <h2 class="pane-title">Archetype Alignment Matrix</h2>
-                            <div class="pane-desc">{archetype_name} ({archetype_key})</div>
+                            <div class="pane-desc">{archetype_name_esc} ({archetype_key_esc})</div>
                         </div>
-                        <span class="badge font-mono">Conviction: {decision.get('conviction', 'Moderate')}</span>
+                        <span class="badge font-mono">Conviction: {conviction_esc}</span>
                     </div>
                     <p style="color: var(--text-secondary); font-size: 13px; margin-bottom: 10px;">
-                        {archetype_desc}
+                        {archetype_desc_esc}
                     </p>
                     <div class="regime-callout">
                         <div style="font-weight: 600; font-size: 12.5px; margin-bottom: 3px;">
-                            Regime Classification: <span class="state-nominal">{macro_regime.get('name', 'Balanced Rotation')}</span>
+                            Regime Classification: <span class="state-nominal">{macro_regime_name_esc}</span>
                         </div>
-                        <div style="font-size: 12px; color: var(--text-secondary);">{macro_regime.get('summary', '')}</div>
+                        <div style="font-size: 12px; color: var(--text-secondary);">{macro_regime_summary_esc}</div>
                     </div>
                     <div class="partition-strip bottom-flush">
                         <div class="partition-cell">
@@ -2186,9 +2381,9 @@ class DashboardRenderer:
                     <div class="pane-header">
                         <div>
                             <h2 class="pane-title">Macro Drivers &amp; Sensitivity Forces</h2>
-                            <div class="pane-desc">Weighted cross-asset tailwinds and headwinds acting on {ticker}</div>
+                            <div class="pane-desc">Weighted cross-asset tailwinds and headwinds acting on {ticker_esc}</div>
                         </div>
-                        <span class="font-mono text-muted-xs">{decision.get('alignment_gauge', '')}</span>
+                        <span class="font-mono text-muted-xs">{alignment_gauge_esc}</span>
                     </div>
                     <div style="margin-bottom: 14px;">
                         <div class="force-section-title state-positive">Active Macro Tailwinds</div>
@@ -2210,7 +2405,7 @@ class DashboardRenderer:
                             <h2 class="pane-title">Interactive Relationship Node Map</h2>
                             <div class="pane-desc">Cross-asset factor transmission network &amp; archetype coupling (drag to pan, scroll to zoom)</div>
                         </div>
-                        <span id="nodeMapStatus" class="badge font-mono">12 Nodes &bull; Deterministic</span>
+                        <span id="nodeMapStatus" class="badge font-mono">{total_nodes} Nodes &bull; Deterministic</span>
                     </div>
                     <div class="spatial-viewport" id="relationshipNodeMapViewport">
                         <div class="viewport-overlay-bar">
@@ -2274,27 +2469,27 @@ class DashboardRenderer:
                 <div class="pane-header">
                     <div>
                         <h2 class="pane-title">Tactical Options Execution Blueprint</h2>
-                        <div class="pane-desc">Primary prescribed strategy for {ticker} based on macro alignment &amp; implied volatility skew</div>
+                        <div class="pane-desc">Primary prescribed strategy for {ticker_esc} based on macro alignment &amp; implied volatility skew</div>
                     </div>
-                    <span class="badge state-nominal font-mono">{tactical.get('strategy', 'Neutral Options Overlay')}</span>
+                    <span class="badge state-nominal font-mono">{tactical_strategy_esc}</span>
                 </div>
-                <p style="font-size: 13px; color: var(--text-secondary);">{tactical.get('rationale', '')}</p>
+                <p style="font-size: 13px; color: var(--text-secondary);">{tactical_rationale_esc}</p>
                 <div class="partition-strip bottom-flush">
                     <div class="partition-cell">
                         <div class="label">Target Strike</div>
-                        <div class="val font-mono">{tactical.get('optimal_strike', 'N/A')}</div>
+                        <div class="val font-mono">{tactical_strike_esc}</div>
                     </div>
                     <div class="partition-cell">
                         <div class="label">Target Delta</div>
-                        <div class="val font-mono">{tactical.get('recommended_delta', 'N/A')}</div>
+                        <div class="val font-mono">{tactical_delta_esc}</div>
                     </div>
                     <div class="partition-cell">
                         <div class="label">Target DTE</div>
-                        <div class="val font-mono">{tactical.get('target_dte', '30-45 DTE')}</div>
+                        <div class="val font-mono">{tactical_dte_esc}</div>
                     </div>
                     <div class="partition-cell">
                         <div class="label">Est. Annualized Yield</div>
-                        <div class="val font-mono state-positive">{tactical.get('estimated_annualized_yield', 'N/A')}</div>
+                        <div class="val font-mono state-positive">{tactical_yield_esc}</div>
                     </div>
                 </div>
             </div>
@@ -2323,8 +2518,8 @@ class DashboardRenderer:
                 <div class="bento-pane">
                     <div class="pane-header">
                         <div>
-                            <h2 class="pane-title">{ticker} Price Trend &amp; Moving Averages</h2>
-                            <div class="pane-desc">Daily Close vs 50-MA &amp; 200-MA (As of {last_trade_date} Close)</div>
+                            <h2 class="pane-title">{ticker_esc} Price Trend &amp; Moving Averages</h2>
+                            <div class="pane-desc">Daily Close vs 50-MA &amp; 200-MA (As of {last_trade_date_esc} Close)</div>
                         </div>
                         <span class="font-mono text-muted-xs">${price:.2f}</span>
                     </div>
@@ -2354,7 +2549,7 @@ class DashboardRenderer:
                         <h2 class="pane-title">Macro Indicator Detailed Focus Visualizer</h2>
                         <div class="pane-desc">Dynamic ratio time-series, 50-day moving average, and regime trajectory</div>
                     </div>
-                    <span id="focusBadge" class="badge {first_status_class}">{first_trend}</span>
+                    <span id="focusBadge" class="badge {first_status_class}">{first_trend_esc}</span>
                 </div>
 
                 <div class="macro-selector-bar" id="macroSelectorBar">
@@ -2364,19 +2559,19 @@ class DashboardRenderer:
                 <div class="partition-strip">
                     <div class="partition-cell">
                         <div class="label">Indicator Name</div>
-                        <div id="focusIndName" class="val">{first_name}</div>
+                        <div id="focusIndName" class="val">{first_name_esc}</div>
                     </div>
                     <div class="partition-cell">
                         <div class="label">Ratio Tickers</div>
-                        <div id="focusIndRatio" class="val font-mono">{first_ratio}</div>
+                        <div id="focusIndRatio" class="val font-mono">{first_ratio_esc}</div>
                     </div>
                     <div class="partition-cell">
                         <div class="label">Current Ratio &amp; 50-MA</div>
-                        <div id="focusIndValue" class="val font-mono">{first_val_str}</div>
+                        <div id="focusIndValue" class="val font-mono">{first_val_str_esc}</div>
                     </div>
                     <div class="partition-cell">
                         <div class="label">90-Day Percentile Rank</div>
-                        <div id="focusIndPercentile" class="val font-mono">{first_pctl_str}</div>
+                        <div id="focusIndPercentile" class="val font-mono">{first_pctl_str_esc}</div>
                     </div>
                 </div>
 
@@ -2385,7 +2580,7 @@ class DashboardRenderer:
                 </div>
 
                 <div id="focusIndMeaning" class="pane-footer-row text-muted-xs">
-                    {first_meaning}
+                    {first_meaning_esc}
                 </div>
             </div>
 
@@ -2408,35 +2603,35 @@ class DashboardRenderer:
             <div class="bento-pane">
                 <div class="pane-header">
                     <div>
-                        <h2 class="pane-title">Strategic Options Specification: {tactical.get('strategy', 'Neutral Options Overlay')}</h2>
-                        <div class="pane-desc">{tactical.get('rationale', '')}</div>
+                        <h2 class="pane-title">Strategic Options Specification: {tactical_strategy_esc}</h2>
+                        <div class="pane-desc">{tactical_rationale_esc}</div>
                     </div>
-                    <span class="badge state-nominal font-mono">{opt_chain.get('expiration', 'Near-Month')} ({opt_chain.get('dte', 30)} DTE)</span>
+                    <span class="badge state-nominal font-mono">{opt_chain_exp_esc} ({opt_chain.get('dte', 30)} DTE)</span>
                 </div>
                 <div class="partition-strip bottom-flush">
                     <div class="partition-cell">
                         <div class="label">Target Strike</div>
-                        <div class="val font-mono">{tactical.get('optimal_strike', 'N/A')}</div>
+                        <div class="val font-mono">{tactical_strike_esc}</div>
                     </div>
                     <div class="partition-cell">
                         <div class="label">Target Delta</div>
-                        <div class="val font-mono">{tactical.get('recommended_delta', 'N/A')}</div>
+                        <div class="val font-mono">{tactical_delta_esc}</div>
                     </div>
                     <div class="partition-cell">
                         <div class="label">Target DTE</div>
-                        <div class="val font-mono">{tactical.get('target_dte', '30-45 DTE')}</div>
+                        <div class="val font-mono">{tactical_dte_esc}</div>
                     </div>
                     <div class="partition-cell">
                         <div class="label">Target Return</div>
-                        <div class="val font-mono state-positive">{tactical.get('estimated_annualized_yield', 'N/A')}</div>
+                        <div class="val font-mono state-positive">{tactical_yield_esc}</div>
                     </div>
                     <div class="partition-cell">
                         <div class="label">Profit Target</div>
-                        <div class="val font-mono">{tactical.get('profit_target', '50% of max')}</div>
+                        <div class="val font-mono">{tactical_profit_esc}</div>
                     </div>
                     <div class="partition-cell">
                         <div class="label">Stop Loss Rule</div>
-                        <div class="val font-mono">{tactical.get('stop_loss_rule', '2x credit')}</div>
+                        <div class="val font-mono">{tactical_stop_esc}</div>
                     </div>
                 </div>
             </div>
@@ -2610,8 +2805,8 @@ class DashboardRenderer:
             <div class="bento-pane">
                 <div class="pane-header">
                     <div>
-                        <h2 class="pane-title">Live Real-Time Option Chain Explorer</h2>
-                        <div class="pane-desc">Expiration: <span class="font-mono state-nominal">{opt_chain.get('expiration', 'Near-Month')} ({opt_chain.get('dte', 30)} DTE)</span> &bull; Spot Price: <span class="font-mono">${price:.2f}</span></div>
+                        <h2 class="pane-title">{chain_explorer_title}</h2>
+                        <div class="pane-desc">Expiration: <span class="font-mono state-nominal">{opt_chain_exp_esc} ({opt_chain.get('dte', 30)} DTE)</span> &bull; Spot Price: <span class="font-mono">${price:.2f}</span></div>
                     </div>
                 </div>
 
@@ -2746,20 +2941,20 @@ class DashboardRenderer:
                         <h2 class="pane-title">Workspace Data Provenance &amp; Telemetry Citations</h2>
                         <div class="pane-desc">Empirical dataset lineage, cryptographic verification digest, and live stream telemetry</div>
                     </div>
-                    <span class="badge trend-bullish font-mono" id="provStatusBadge">EMPIRICAL DATASET VERIFIED</span>
+                    <span class="badge {prov_badge_class} font-mono" id="provStatusBadge">{prov_badge_text}</span>
                 </div>
                 <div class="partition-strip">
                     <div class="partition-cell">
                         <div class="label">Dataset Identifier</div>
-                        <div id="provDatasetId" class="val font-mono">{provenance_data['dataset_id']}</div>
+                        <div id="provDatasetId" class="val font-mono">{prov_dataset_id_esc}</div>
                     </div>
                     <div class="partition-cell">
                         <div class="label">SHA-256 Digest Prefix</div>
-                        <div id="provSha256" class="val font-mono">{provenance_data['sha256_prefix']}</div>
+                        <div id="provSha256" class="val font-mono">{prov_sha_esc}</div>
                     </div>
                     <div class="partition-cell">
                         <div class="label">Generated Timestamp</div>
-                        <div id="provGeneratedUtc" class="val font-mono">{provenance_data['generated_utc']}</div>
+                        <div id="provGeneratedUtc" class="val font-mono">{prov_gen_esc}</div>
                     </div>
                     <div class="partition-cell">
                         <div class="label">Host OS Theme Fallback</div>
@@ -2769,19 +2964,19 @@ class DashboardRenderer:
                 <div class="partition-strip bottom-flush">
                     <div class="partition-cell">
                         <div class="label">Equity Time-Series Source</div>
-                        <div id="provEquityFeed" class="val font-mono">{provenance_data['equity_feed']}</div>
+                        <div id="provEquityFeed" class="val font-mono">{prov_equity_esc}</div>
                     </div>
                     <div class="partition-cell">
                         <div class="label">Options Chain Source</div>
-                        <div id="provOptionsFeed" class="val font-mono">{provenance_data['options_feed']}</div>
+                        <div id="provOptionsFeed" class="val font-mono">{prov_options_esc}</div>
                     </div>
                     <div class="partition-cell">
                         <div class="label">Cross-Asset Validation</div>
-                        <div id="provMacroValidated" class="val font-mono state-positive">{provenance_data['macro_ratios_validated']}</div>
+                        <div id="provMacroValidated" class="val font-mono state-positive">{prov_macro_esc}</div>
                     </div>
                     <div class="partition-cell">
                         <div class="label">Indexed Option Contracts</div>
-                        <div id="provContractsIndexed" class="val font-mono">{provenance_data['contracts_indexed']}</div>
+                        <div id="provContractsIndexed" class="val font-mono">{prov_contracts_esc}</div>
                     </div>
                 </div>
             </div>
@@ -2823,9 +3018,9 @@ class DashboardRenderer:
                     <button type="button" class="mini-inspect-btn" onclick="triggerIncrementalStateRefresh()">Verify Incremental Refresh</button>
                 </div>
                 <div id="telemetryEventLog" class="font-mono" style="font-size: 11.5px; color: var(--text-secondary); display: flex; flex-direction: column; gap: 6px;">
-                    <div>[{generated_utc}] [INIT] Loaded empirical dataset {provenance_data['dataset_id']} (SHA-256: {provenance_data['sha256_prefix']}).</div>
-                    <div>[{generated_utc}] [VALIDATION] Verified {valid_indicators_count}/{num_indicators} cross-asset ratio series and {total_calls + total_puts} option contracts.</div>
-                    <div>[{generated_utc}] [THEME] Host OS theme fallback detected as '{system_theme}'; matchMedia listener active.</div>
+                    <div>[{prov_gen_esc}] [INIT] Loaded dataset {prov_dataset_id_esc} (SHA-256: {prov_sha_esc}, status: {prov_badge_text}).</div>
+                    <div>[{prov_gen_esc}] [VALIDATION] Verified {valid_indicators_count}/{num_indicators} cross-asset ratio series and {total_calls + total_puts} option contracts.</div>
+                    <div>[{prov_gen_esc}] [THEME] Host OS theme fallback detected as '{system_theme}'; matchMedia listener active.</div>
                 </div>
             </div>
         </section>
@@ -2833,7 +3028,7 @@ class DashboardRenderer:
     </main>
 
     <footer>
-        Macro Flow Stock Navigator &bull; Dataset <span class="font-mono">{provenance_data['dataset_id']}</span> &bull; {last_trade_date}
+        Macro Flow Stock Navigator &bull; Dataset <span class="font-mono">{prov_dataset_id_esc}</span> &bull; {last_trade_date_esc}
     </footer>
 
     <script>
@@ -2866,7 +3061,7 @@ class DashboardRenderer:
         let focusIndicatorChartInstance = null;
         const indicatorChartInstances = {{}};
         let payoffChartInstance = null;
-        let currentFocusKey = "{first_ind_key}";
+        let currentFocusKey = {first_ind_key_js};
         let currentSimStrategy = "CC";
 
         // Interactive Relationship Node Map Viewport State
@@ -3023,23 +3218,44 @@ class DashboardRenderer:
             const container = document.getElementById("macroHeatmapMatrix");
             if (!container) return;
             const keys = Object.keys(INDICATORS_DATA);
-            const htmlParts = [];
+            container.textContent = "";
 
             keys.forEach(key => {{
-                const ind = INDICATORS_DATA[key];
+                const ind = INDICATORS_DATA[key] || {{}};
                 const pctl = parseFloat(ind.percentile_90d || 50.0);
                 const bg = computeHeatmapColor(pctl);
                 const highContrastText = pctl > 32 ? "#FFFFFF" : "var(--text-primary)";
                 const subText = pctl > 32 ? "rgba(255,255,255,0.82)" : "var(--text-secondary)";
-                htmlParts.push(`
-                    <div class="heatmap-cell" style="background-color: ${{bg}};" onclick="switchTab('charts'); selectFocusIndicator('${{key}}');" title="${{ind.display_name}}: ${{ind.market_meaning}}">
-                        <div class="font-mono" style="font-size: 11px; font-weight: 700; color: ${{highContrastText}};">${{ind.ratio_tickers}}</div>
-                        <div class="font-mono" style="font-size: 15px; font-weight: 700; margin: 3px 0; color: ${{highContrastText}};">${{pctl.toFixed(1)}}%</div>
-                        <div class="font-mono" style="font-size: 10px; color: ${{subText}};">${{ind.trend_signal}}</div>
-                    </div>
-                `);
+
+                const cell = document.createElement("div");
+                cell.className = "heatmap-cell";
+                cell.style.backgroundColor = bg;
+                cell.title = `${{ind.display_name || key}}: ${{ind.market_meaning || ""}}`;
+                cell.addEventListener("click", () => {{
+                    switchTab("charts");
+                    selectFocusIndicator(key);
+                }});
+
+                const ratioEl = document.createElement("div");
+                ratioEl.className = "font-mono";
+                ratioEl.style.cssText = `font-size: 11px; font-weight: 700; color: ${{highContrastText}};`;
+                ratioEl.textContent = String(ind.ratio_tickers || key);
+
+                const pctlEl = document.createElement("div");
+                pctlEl.className = "font-mono";
+                pctlEl.style.cssText = `font-size: 15px; font-weight: 700; margin: 3px 0; color: ${{highContrastText}};`;
+                pctlEl.textContent = `${{pctl.toFixed(1)}}%`;
+
+                const trendEl = document.createElement("div");
+                trendEl.className = "font-mono";
+                trendEl.style.cssText = `font-size: 10px; color: ${{subText}};`;
+                trendEl.textContent = String(ind.trend_signal || "");
+
+                cell.appendChild(ratioEl);
+                cell.appendChild(pctlEl);
+                cell.appendChild(trendEl);
+                container.appendChild(cell);
             }});
-            container.innerHTML = htmlParts.join("");
         }}
 
         // ============================================================================
@@ -3158,32 +3374,74 @@ class DashboardRenderer:
             const ty = nodeMapState.panY;
             const sc = nodeMapState.scale;
 
-            let svgContent = `<g transform="translate(${{tx}}, ${{ty}}) scale(${{sc}})">`;
+            const svgNS = "http://www.w3.org/2000/svg";
+            svg.textContent = "";
+            const rootG = document.createElementNS(svgNS, "g");
+            rootG.setAttribute("transform", `translate(${{tx}}, ${{ty}}) scale(${{sc}})`);
 
             // Render semi-transparent edges derived from connected node state
             edges.forEach(e => {{
                 const n1 = nodeLookup[e.from];
                 const n2 = nodeLookup[e.to];
                 if (!n1 || !n2) return;
-                svgContent += `<line x1="${{n1.x.toFixed(1)}}" y1="${{n1.y.toFixed(1)}}" x2="${{n2.x.toFixed(1)}}" y2="${{n2.y.toFixed(1)}}" stroke="${{e.color}}" stroke-opacity="0.45" stroke-width="${{e.weight}}" />`;
+                const line = document.createElementNS(svgNS, "line");
+                line.setAttribute("x1", n1.x.toFixed(1));
+                line.setAttribute("y1", n1.y.toFixed(1));
+                line.setAttribute("x2", n2.x.toFixed(1));
+                line.setAttribute("y2", n2.y.toFixed(1));
+                line.setAttribute("stroke", e.color);
+                line.setAttribute("stroke-opacity", "0.45");
+                line.setAttribute("stroke-width", String(e.weight));
+                rootG.appendChild(line);
             }});
 
-            // Render nodes
+            // Render nodes safely using SVG DOM APIs
             nodes.forEach(n => {{
                 const isSelected = nodeMapState.selectedNodeId === n.id;
                 const strokeColor = isSelected ? tokens.textPrimary : tokens.bgSurface;
                 const strokeW = isSelected ? 2.5 : 1.5;
-                svgContent += `
-                    <g class="network-node" style="cursor:pointer;" onclick="onNetworkNodeClick('${{n.id}}')">
-                        <circle cx="${{n.x.toFixed(1)}}" cy="${{n.y.toFixed(1)}}" r="${{n.r}}" fill="${{n.color}}" fill-opacity="0.9" stroke="${{strokeColor}}" stroke-width="${{strokeW}}" />
-                        <text x="${{n.x.toFixed(1)}}" y="${{(n.y - n.r - 5).toFixed(1)}}" text-anchor="middle" fill="${{tokens.textPrimary}}" font-family="IBM Plex Mono, monospace" font-size="10.5" font-weight="600">${{n.label}}</text>
-                        <text x="${{n.x.toFixed(1)}}" y="${{(n.y + 3.5).toFixed(1)}}" text-anchor="middle" fill="#FFFFFF" font-family="IBM Plex Mono, monospace" font-size="9.5" font-weight="600">${{n.sub}}</text>
-                    </g>
-                `;
+
+                const g = document.createElementNS(svgNS, "g");
+                g.setAttribute("class", "network-node");
+                g.style.cursor = "pointer";
+                g.addEventListener("click", () => onNetworkNodeClick(n.id));
+
+                const circle = document.createElementNS(svgNS, "circle");
+                circle.setAttribute("cx", n.x.toFixed(1));
+                circle.setAttribute("cy", n.y.toFixed(1));
+                circle.setAttribute("r", String(n.r));
+                circle.setAttribute("fill", n.color);
+                circle.setAttribute("fill-opacity", "0.9");
+                circle.setAttribute("stroke", strokeColor);
+                circle.setAttribute("stroke-width", String(strokeW));
+
+                const labelText = document.createElementNS(svgNS, "text");
+                labelText.setAttribute("x", n.x.toFixed(1));
+                labelText.setAttribute("y", (n.y - n.r - 5).toFixed(1));
+                labelText.setAttribute("text-anchor", "middle");
+                labelText.setAttribute("fill", tokens.textPrimary);
+                labelText.setAttribute("font-family", "IBM Plex Mono, monospace");
+                labelText.setAttribute("font-size", "10.5");
+                labelText.setAttribute("font-weight", "600");
+                labelText.textContent = String(n.label);
+
+                const subTextEl = document.createElementNS(svgNS, "text");
+                subTextEl.setAttribute("x", n.x.toFixed(1));
+                subTextEl.setAttribute("y", (n.y + 3.5).toFixed(1));
+                subTextEl.setAttribute("text-anchor", "middle");
+                subTextEl.setAttribute("fill", "#FFFFFF");
+                subTextEl.setAttribute("font-family", "IBM Plex Mono, monospace");
+                subTextEl.setAttribute("font-size", "9.5");
+                subTextEl.setAttribute("font-weight", "600");
+                subTextEl.textContent = String(n.sub);
+
+                g.appendChild(circle);
+                g.appendChild(labelText);
+                g.appendChild(subTextEl);
+                rootG.appendChild(g);
             }});
 
-            svgContent += `</g>`;
-            svg.innerHTML = svgContent;
+            svg.appendChild(rootG);
         }}
 
         function onNetworkNodeClick(nodeId) {{
@@ -4375,7 +4633,12 @@ class DashboardRenderer:
         function initLiveSSEStream() {{
             if (typeof EventSource === "undefined" || window.location.protocol === "file:") return;
             try {{
-                const sseUrl = new URLSearchParams(window.location.search).get("sse") || "/events";
+                const rawSse = new URLSearchParams(window.location.search).get("sse");
+                const sseUrl = rawSse === null ? "/events" : rawSse;
+                if (!sseUrl.startsWith("/") || sseUrl.startsWith("//") || /[\r\n]/.test(sseUrl)) {{
+                    appendTelemetryLog("[SSE] Rejected non-same-origin telemetry stream URL.");
+                    return;
+                }}
                 const es = new EventSource(sseUrl);
                 es.onopen = () => {{
                     appendTelemetryLog(`[SSE] Connected to live telemetry stream (${{sseUrl}}).`);

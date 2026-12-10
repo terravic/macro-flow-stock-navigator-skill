@@ -1,8 +1,9 @@
 ---
 name: macro-flow-stock-navigator
 description: >-
-  Retrieves real-time macro market indicators (RSP/SPY, GLD/SPX, NDX/SPX,
-  IWM/SPY, SPX/GDP, SPHB/SPLV, XLY/XLP, VIX/SPX), classifies target stock tickers by market
+  Retrieves 14 real-time macro market indicators (RSP/SPY, GLD/SPX, NDX/SPX,
+  IWM/SPY, SPX/GDP, SPHB/SPLV, XLY/XLP, VIX/SPX, COPX/GLD, HYG/LQD, TIP/IEF,
+  VIX9D/VIX, XBI/XLV, PKG/SPY), classifies target stock tickers by market
   archetype (Mega-Cap Tech, High-Beta Speculative, Cyclical, Defensive, Financials), and computes
   a multi-factor macro alignment score to output a clean, business-like trading decision
   dashboard and tactical options playbook (Selling Covered Calls, Selling Cash-Secured Puts, Unusual Flow Tracking).

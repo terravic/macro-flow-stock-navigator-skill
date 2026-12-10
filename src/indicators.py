@@ -28,8 +28,8 @@ class MacroIndicatorCalculator:
         y = clean_s.iloc[-window:].values
         x = np.arange(len(y))
         
-        cov = np.cov(x, y)[0, 1]
-        var = np.var(x)
+        cov = np.cov(x, y, ddof=1)[0, 1]
+        var = np.var(x, ddof=1)
         slope = cov / var if var != 0 else 0.0
         
         mean_val = np.mean(y)
@@ -80,9 +80,24 @@ class MacroIndicatorCalculator:
         """
         Computes metrics for a single ratio indicator.
         """
-        df = pd.DataFrame({"num": num_series, "denom": denom_series}).dropna()
-        
-        if len(df) < 5:
+        if is_spx_gdp and (not np.isfinite(nominal_gdp_trillions) or nominal_gdp_trillions <= 0):
+            raise ValueError(
+                f"nominal_gdp_trillions must be a finite positive number, got {nominal_gdp_trillions!r}"
+            )
+
+        num_clean = num_series[~num_series.index.duplicated(keep="last")]
+        denom_clean = denom_series[~denom_series.index.duplicated(keep="last")]
+        df = pd.DataFrame({"num": num_clean, "denom": denom_clean}).dropna()
+        if not is_spx_gdp:
+            df = df[df["denom"] != 0]
+
+        if is_spx_gdp:
+            ratio_series = (df["num"] * 0.0085 / nominal_gdp_trillions) * 100.0
+        else:
+            ratio_series = df["num"] / df["denom"]
+
+        ratio_series = ratio_series.replace([np.inf, -np.inf], np.nan).dropna()
+        if len(ratio_series) < 5:
             return {
                 "id": name,
                 "display_name": display_name,
@@ -100,12 +115,6 @@ class MacroIndicatorCalculator:
                 "history_dates": [],
                 "history_ma50": []
             }
-
-        if is_spx_gdp:
-            spx_level = df["num"]
-            ratio_series = (spx_level * 0.0085 / nominal_gdp_trillions) * 100.0
-        else:
-            ratio_series = df["num"] / df["denom"]
 
         current_val = float(ratio_series.iloc[-1])
         ma50_series = ratio_series.rolling(window=min(50, len(ratio_series)), min_periods=5).mean()
@@ -202,7 +211,12 @@ class MacroIndicatorCalculator:
             )
 
         # 2. GLD / SPX (Gold vs S&P 500)
-        spx_series = price_data.get("SPX", price_data.get("SPY", pd.Series()))
+        if "SPX" in price_data:
+            spx_series = price_data["SPX"]
+        elif "SPY" in price_data:
+            spx_series = price_data["SPY"] * 10.0
+        else:
+            spx_series = pd.Series(dtype=float)
         if "GLD" in price_data and len(spx_series) > 0:
             indicators["GLD_SPX"] = cls.compute_indicator_profile(
                 name="GLD_SPX",
@@ -322,8 +336,8 @@ class MacroIndicatorCalculator:
                 ratio_tickers="TIP / IEF",
                 num_series=price_data["TIP"],
                 denom_series=price_data["IEF"],
-                meaning_rising="Inflation compensation climbing; capital cost pressure",
-                meaning_falling="Real rates easing / multiple expansion tailwind for growth"
+                meaning_rising="Breakeven inflation rising / real yields supportive of pricing power and growth",
+                meaning_falling="Real yields tightening / higher real cost of capital compressing long-duration multiples"
             )
 
         # 12. VIX9D / VIX (Volatility Term Structure Panic Inversion)
