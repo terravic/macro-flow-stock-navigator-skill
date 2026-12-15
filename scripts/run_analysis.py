@@ -9,10 +9,9 @@ import os
 import re
 import math
 import argparse
-import json
 
-# Ensure project root is in sys.path
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+_PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+sys.path.insert(0, _PROJECT_ROOT)
 
 from src.data_fetcher import MarketDataFetcher
 from src.indicators import MacroIndicatorCalculator
@@ -60,65 +59,47 @@ def run_navigator(
         raise ValueError("--output path must not be empty")
 
     fetcher = MarketDataFetcher()
-    
-    # 1. Fetch Real-Time Market & Ticker Time Series
     prices_dict, ticker_info = fetcher.fetch_market_and_ticker_data(
         ticker=ticker,
-        lookback_days=lookback_days
+        lookback_days=lookback_days,
     )
-
-    # 2. Compute 14 Core Macro Indicators
     indicators = MacroIndicatorCalculator.compute_all_indicators(
         price_data=prices_dict,
-        nominal_gdp=nominal_gdp
+        nominal_gdp=nominal_gdp,
     )
-
-    # 3. Execute Decision Alignment Engine
     decision = AlignmentDecisionEngine.evaluate(
         ticker_info=ticker_info,
-        indicators=indicators
+        indicators=indicators,
     )
 
-    # 4. Render Desired Output Format
-    if output_format == "json":
-        rendered = DashboardRenderer.render_json(
-            ticker_info=ticker_info,
-            indicators=indicators,
-            decision=decision,
-            shares_held=shares_held,
-            cash_available=cash_available
-        )
-    elif output_format == "html" or output_format == "canvas":
-        rendered = DashboardRenderer.render_html(
-            ticker_info=ticker_info,
-            indicators=indicators,
-            decision=decision,
-            shares_held=shares_held,
-            cash_available=cash_available
-        )
-    elif output_format == "summary":
+    if output_format == "summary":
         rendered = (
             f"[{decision['signal_badge']}] {ticker} (${ticker_info['current_price']:.2f}) | "
             f"Archetype: {decision['archetype_name']} | "
             f"Alignment: {decision['alignment_score']:+.1f}/100 | "
             f"Playbook: {decision['options_playbook']['tactical_execution']['strategy']}"
         )
-    else: # "markdown"
-        rendered = DashboardRenderer.render_markdown(
+    else:
+        render_fn = {
+            "json": DashboardRenderer.render_json,
+            "html": DashboardRenderer.render_html,
+            "canvas": DashboardRenderer.render_html,
+            "markdown": DashboardRenderer.render_markdown,
+        }.get(output_format, DashboardRenderer.render_markdown)
+        rendered = render_fn(
             ticker_info=ticker_info,
             indicators=indicators,
             decision=decision,
             shares_held=shares_held,
-            cash_available=cash_available
+            cash_available=cash_available,
         )
 
-    # 5. Save to file if requested
     if output_file is not None:
         os.makedirs(os.path.dirname(os.path.abspath(output_file)), exist_ok=True)
         with open(output_file, "w", encoding="utf-8") as f:
             f.write(rendered)
         try:
-            rel_output = os.path.relpath(output_file, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+            rel_output = os.path.relpath(output_file, _PROJECT_ROOT)
         except ValueError:
             rel_output = os.path.abspath(output_file)
         print(f"[OUTPUT] Output saved to: {rel_output}", file=sys.stderr)

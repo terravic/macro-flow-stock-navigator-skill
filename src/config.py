@@ -3,8 +3,6 @@ Configuration settings, archetypes taxonomy, and indicator parameters
 for Macro Flow Stock Navigator.
 """
 
-from typing import Dict, List, Any
-
 # ---------------------------------------------------------
 # Default Macro Indicator Tickers
 # ---------------------------------------------------------
@@ -156,80 +154,17 @@ STOCK_ARCHETYPES = {
 # ---------------------------------------------------------
 # Known Ticker to Archetype Lookup
 # ---------------------------------------------------------
+_ADDITIONAL_ARCHETYPE_TICKERS = {
+    "MEGA_CAP_TECH": ("AVGO", "AMD", "ORCL", "CRM"),
+    "HIGH_BETA_GROWTH": ("DKNG", "SMCI", "MARA", "RIOT"),
+    "CYCLICAL_INDUSTRIAL": ("BA",),
+    "DEFENSIVE_VALUE": ("COST",),
+}
+
 TICKER_ARCHETYPE_LOOKUP = {
-    # Mega-Cap Tech
-    "GOOG": "MEGA_CAP_TECH",
-    "GOOGL": "MEGA_CAP_TECH",
-    "MSFT": "MEGA_CAP_TECH",
-    "AAPL": "MEGA_CAP_TECH",
-    "NVDA": "MEGA_CAP_TECH",
-    "META": "MEGA_CAP_TECH",
-    "AMZN": "MEGA_CAP_TECH",
-    "TSLA": "MEGA_CAP_TECH",
-    "AVGO": "MEGA_CAP_TECH",
-    "AMD": "MEGA_CAP_TECH",
-    "ORCL": "MEGA_CAP_TECH",
-    "CRM": "MEGA_CAP_TECH",
-    
-    # High Beta Growth / Speculative
-    "SOFI": "HIGH_BETA_GROWTH",
-    "PLTR": "HIGH_BETA_GROWTH",
-    "ROKU": "HIGH_BETA_GROWTH",
-    "AFRM": "HIGH_BETA_GROWTH",
-    "COIN": "HIGH_BETA_GROWTH",
-    "UPST": "HIGH_BETA_GROWTH",
-    "RBLX": "HIGH_BETA_GROWTH",
-    "PATH": "HIGH_BETA_GROWTH",
-    "HOOD": "HIGH_BETA_GROWTH",
-    "SHOP": "HIGH_BETA_GROWTH",
-    "SQ": "HIGH_BETA_GROWTH",
-    "IONQ": "HIGH_BETA_GROWTH",
-    "DKNG": "HIGH_BETA_GROWTH",
-    "SMCI": "HIGH_BETA_GROWTH",
-    "MARA": "HIGH_BETA_GROWTH",
-    "RIOT": "HIGH_BETA_GROWTH",
-    
-    # Cyclical & Industrial
-    "CAT": "CYCLICAL_INDUSTRIAL",
-    "DE": "CYCLICAL_INDUSTRIAL",
-    "GM": "CYCLICAL_INDUSTRIAL",
-    "F": "CYCLICAL_INDUSTRIAL",
-    "NKE": "CYCLICAL_INDUSTRIAL",
-    "DAL": "CYCLICAL_INDUSTRIAL",
-    "UAL": "CYCLICAL_INDUSTRIAL",
-    "URI": "CYCLICAL_INDUSTRIAL",
-    "FCX": "CYCLICAL_INDUSTRIAL",
-    "XOM": "CYCLICAL_INDUSTRIAL",
-    "CVX": "CYCLICAL_INDUSTRIAL",
-    "BA": "CYCLICAL_INDUSTRIAL",
-    
-    # Defensive & Value
-    "JNJ": "DEFENSIVE_VALUE",
-    "PG": "DEFENSIVE_VALUE",
-    "KO": "DEFENSIVE_VALUE",
-    "PEP": "DEFENSIVE_VALUE",
-    "MCD": "DEFENSIVE_VALUE",
-    "WMT": "DEFENSIVE_VALUE",
-    "UNH": "DEFENSIVE_VALUE",
-    "PFE": "DEFENSIVE_VALUE",
-    "NEE": "DEFENSIVE_VALUE",
-    "SO": "DEFENSIVE_VALUE",
-    "DUK": "DEFENSIVE_VALUE",
-    "CL": "DEFENSIVE_VALUE",
-    "COST": "DEFENSIVE_VALUE",
-    
-    # Financials
-    "JPM": "FINANCIAL_BANKING",
-    "BAC": "FINANCIAL_BANKING",
-    "GS": "FINANCIAL_BANKING",
-    "MS": "FINANCIAL_BANKING",
-    "C": "FINANCIAL_BANKING",
-    "WFC": "FINANCIAL_BANKING",
-    "BLK": "FINANCIAL_BANKING",
-    "SCHW": "FINANCIAL_BANKING",
-    "AXP": "FINANCIAL_BANKING",
-    "V": "FINANCIAL_BANKING",
-    "MA": "FINANCIAL_BANKING",
+    ticker: archetype_key
+    for archetype_key, archetype_cfg in STOCK_ARCHETYPES.items()
+    for ticker in (*archetype_cfg["examples"], *_ADDITIONAL_ARCHETYPE_TICKERS.get(archetype_key, ()))
 }
 
 # ---------------------------------------------------------

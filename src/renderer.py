@@ -6,14 +6,22 @@ strictly adhering to DESIGN.md specifications.
 
 import hashlib
 import html
+import itertools
 import json
 import os
+import shutil
 import subprocess
 import sys
 from datetime import datetime, timezone
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, Optional, Tuple
 
 from src import __version__
+
+_OPTION_TIERS = (
+    ("conservative", "Conservative (0.20Δ)"),
+    ("balanced", "Balanced (0.30Δ)"),
+    ("aggressive", "Aggressive (0.40Δ)"),
+)
 
 
 def _esc(val: Any) -> str:
@@ -33,6 +41,43 @@ def _safe_json_for_script(obj: Any) -> str:
     )
 
 
+def _detect_linux_theme() -> Optional[str]:
+    gtk_theme = os.environ.get("GTK_THEME", "").lower()
+    if "dark" in gtk_theme:
+        return "dark"
+    if "light" in gtk_theme:
+        return "light"
+
+    if shutil.which("gsettings"):
+        for key in ("color-scheme", "gtk-theme"):
+            try:
+                res = subprocess.run(
+                    ["gsettings", "get", "org.gnome.desktop.interface", key],
+                    capture_output=True,
+                    text=True,
+                    timeout=1.5,
+                )
+            except Exception:
+                continue
+            if res.returncode != 0:
+                continue
+            out = res.stdout.strip().lower()
+            if "dark" in out:
+                return "dark"
+            if "light" in out or "default" in out:
+                return "light"
+
+    kde_path = os.path.expanduser("~/.config/kdeglobals")
+    try:
+        with open(kde_path, "r", encoding="utf-8", errors="ignore") as f:
+            content = f.read().lower()
+        if "breezedark" in content or "dark" in content:
+            return "dark"
+    except OSError:
+        pass
+    return None
+
+
 def detect_host_system_theme() -> str:
     """
     Queries the native OS appearance preference across macOS, Windows, and Linux
@@ -50,7 +95,8 @@ def detect_host_system_theme() -> str:
             if res.returncode == 0 and "dark" in res.stdout.strip().lower():
                 return "dark"
             return "light"
-        elif sys.platform == "win32":
+
+        if sys.platform == "win32":
             import winreg  # type: ignore
 
             with winreg.OpenKey(
@@ -59,35 +105,10 @@ def detect_host_system_theme() -> str:
             ) as key:
                 val, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
             return "light" if int(val) == 1 else "dark"
-        else:
-            # Linux: check GTK_THEME, gsettings, and kdeglobals
-            gtk_theme = os.environ.get("GTK_THEME", "").lower()
-            if "dark" in gtk_theme:
-                return "dark"
-            if "light" in gtk_theme:
-                return "light"
 
-            for cmd in [
-                ["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"],
-                ["gsettings", "get", "org.gnome.desktop.interface", "gtk-theme"],
-            ]:
-                try:
-                    res = subprocess.run(cmd, capture_output=True, text=True, timeout=1.5)
-                    if res.returncode == 0:
-                        out = res.stdout.strip().lower()
-                        if "dark" in out:
-                            return "dark"
-                        if "light" in out or "default" in out:
-                            return "light"
-                except Exception:
-                    pass
-
-            kde_path = os.path.expanduser("~/.config/kdeglobals")
-            if os.path.isfile(kde_path):
-                with open(kde_path, "r", encoding="utf-8", errors="ignore") as f:
-                    content = f.read().lower()
-                    if "breezedark" in content or "dark" in content:
-                        return "dark"
+        detected = _detect_linux_theme()
+        if detected is not None:
+            return detected
     except Exception:
         pass
     return "dark"
@@ -97,6 +118,130 @@ class DashboardRenderer:
     """
     Renders the executive Macro Flow Stock Navigator dashboard.
     """
+
+    @staticmethod
+    def _format_pct_change(chg: float) -> str:
+        return f"{0.0 if chg == 0 else chg:+.2f}%"
+
+    @staticmethod
+    def _summarize_provenance(ticker_info: Dict[str, Any]) -> Tuple[str, list, bool]:
+        data_prov = ticker_info.get("data_provenance", {})
+        synthetic_benchmarks = data_prov.get("synthetic_benchmarks", [])
+        options_source = ticker_info.get("options_data", {}).get("source", "live_yahoo")
+        has_synthetic = (
+            bool(data_prov.get("has_synthetic_data", False))
+            or bool(synthetic_benchmarks)
+            or (options_source != "live_yahoo")
+        )
+        return options_source, synthetic_benchmarks, has_synthetic
+
+    @staticmethod
+    def _classify_indicator_status(ind: Dict[str, Any]) -> Tuple[str, str]:
+        ma_status = str(ind.get("ma50_status", ""))
+        trend = str(ind.get("trend_signal", "Flat"))
+        if "Above" in ma_status or "Rising" in trend:
+            return "trend-bullish", "var(--viz-emerald)"
+        if "Below" in ma_status or "Falling" in trend:
+            return "trend-bearish", "var(--viz-rose)"
+        return "trend-neutral", "var(--viz-teal)"
+
+    @staticmethod
+    def _classify_signal_badge(action_badge: str) -> str:
+        if "BUY" in action_badge or "ACCUMULATE" in action_badge:
+            return "badge-signal-buy"
+        if "SELL" in action_badge or "REDUCE" in action_badge:
+            return "badge-signal-sell"
+        return "badge-signal-neutral"
+
+    @staticmethod
+    def _render_force_items(forces: list, tone_class: str, empty_msg: str) -> str:
+        if not forces:
+            return f'<div class="text-muted-xs">{empty_msg}</div>'
+        return "".join(
+            f'<div class="force-item">'
+            f'<span class="force-tag font-mono {tone_class}">{_esc(item["ratio"])}</span>'
+            f'<div><div class="force-title">{_esc(item["indicator"])} '
+            f'<span class="font-mono text-muted-xs">({_esc(item["trend"])}, {item.get("impact_score", 0.0):+.2f})</span>'
+            f'</div><div class="force-desc">{_esc(item["meaning"])}</div></div></div>'
+            for item in forces
+        )
+
+    @classmethod
+    def _render_md_portfolio_section(
+        cls,
+        price: float,
+        cc_matrix: Dict[str, Any],
+        csp_matrix: Dict[str, Any],
+        shares_held: int,
+        cash_available: float,
+    ) -> list:
+        positioning = cls._build_portfolio_positioning(
+            price=price,
+            cc_matrix=cc_matrix,
+            csp_matrix=csp_matrix,
+            shares_held=shares_held,
+            cash_available=cash_available,
+        )
+        if positioning is None:
+            return []
+
+        lines = ["## Portfolio Positioning & Tailored Options Recommendations", ""]
+        if "covered_calls" in positioning:
+            cc_pos = positioning["covered_calls"]
+            num_contracts = cc_pos["contracts"]
+            remainder = cc_pos["unhedged_shares"]
+            lines.append(f"### Tailored Covered Call Strategy ({shares_held:,} Shares Held)")
+            if num_contracts > 0:
+                lines.append(
+                    f"- **Covered Call Capacity:** `{num_contracts} contract(s)` (100 shares per contract). Remainder unhedged: `{remainder} shares`."
+                )
+                balanced_cc = cc_matrix.get("balanced", {})
+                cons_cc = cc_matrix.get("conservative", {})
+                agg_cc = cc_matrix.get("aggressive", {})
+                if balanced_cc:
+                    mid_p = balanced_cc.get("mid", 0.0)
+                    called_gain = (balanced_cc.get("strike", price) - price + mid_p) * 100.0 * num_contracts
+                    cons_income = cons_cc.get("mid", 0.0) * 100 * num_contracts
+                    agg_income = agg_cc.get("mid", 0.0) * 100 * num_contracts
+                    lines.extend([
+                        f"- **Recommended Strike:** `${balanced_cc.get('strike', 0.0):.2f}` ({balanced_cc.get('delta', 0.0):+.2f}Δ, ~{balanced_cc.get('otm_pct', 0.0):.1f}% OTM) expiring in `{balanced_cc.get('dte', 30)}d`.",
+                        f"- **Est. Income Generated:** `${cc_pos['estimated_income_dollars']:,.2f}` upfront cash premium (`+{balanced_cc.get('yield_unassigned', 0.0):.1f}%` annualized yield).",
+                        f"- **If Called Away:** Total realized gain of `+${called_gain:,.2f}` (`+{balanced_cc.get('return_called_away', 0.0):.1f}%`).",
+                        f"- **Alternative Tiers:** Conservative Strike: `${cons_cc.get('strike', 0.0):.2f}` (`${cons_income:,.2f}` income) | Aggressive Strike: `${agg_cc.get('strike', 0.0):.2f}` (`${agg_income:,.2f}` income).",
+                    ])
+            else:
+                lines.append(
+                    f"- *Note:* Covered calls require increments of 100 shares per contract. You hold {shares_held} shares. Accumulate {100 - remainder} more shares to sell 1 covered call contract."
+                )
+            lines.append("")
+
+        if "cash_secured_puts" in positioning:
+            csp_pos = positioning["cash_secured_puts"]
+            balanced_csp = csp_matrix.get("balanced", {})
+            cons_csp = csp_matrix.get("conservative", {})
+            agg_csp = csp_matrix.get("aggressive", {})
+            strike = csp_pos["recommended_strike"]
+            req_per_contract = strike * 100.0
+            num_csp = csp_pos["contracts"]
+            lines.append(f"### Tailored Cash-Secured Put Strategy (${cash_available:,.2f} Cash Available)")
+            if num_csp > 0:
+                mid_p = balanced_csp.get("mid", 0.0)
+                cons_strike = float(cons_csp.get("strike", strike))
+                cons_contracts = int(cash_available // (cons_strike * 100.0)) if cons_strike > 0 else 0
+                lines.extend([
+                    f"- **Cash-Secured Put Capacity:** `{num_csp} contract(s)` at `${strike:.2f}` strike (Collateral utilized: `${csp_pos['collateral_utilized_dollars']:,.2f}`, Unused cash: `${csp_pos['unused_cash_dollars']:,.2f}`).",
+                    f"- **Target Strike:** `${strike:.2f}` ({balanced_csp.get('delta', 0.0):+.2f}Δ, ~{balanced_csp.get('otm_pct', 0.0):.1f}% discount) expiring in `{balanced_csp.get('dte', 30)}d`.",
+                    f"- **Est. Cash Premium Harvest:** `+${csp_pos['estimated_income_dollars']:,.2f}` upfront credit (`+{balanced_csp.get('annualized_roc', 0.0):.1f}%` annualized ROC).",
+                    f"- **Net Effective Purchase Price if Assigned:** `${balanced_csp.get('net_cost_basis', strike - mid_p):.2f}` (`{balanced_csp.get('discount_pct', 0.0):.1f}%` discount below current market price ${price:.2f}).",
+                    f"- **Alternative Tiers:** Conservative Strike: `${cons_csp.get('strike', 0.0):.2f}` ({cons_contracts} contracts, `+{cons_csp.get('annualized_roc', 0.0):.1f}%` ROC) | Aggressive Strike: `${agg_csp.get('strike', 0.0):.2f}` (`+{agg_csp.get('annualized_roc', 0.0):.1f}%` ROC).",
+                ])
+            else:
+                lines.append(
+                    f"- *Note:* 1 Cash-Secured Put contract at the balanced strike (${strike:.2f}) requires `${req_per_contract:,.2f}` in collateral. You have `${cash_available:,.2f}`."
+                )
+            lines.append("")
+
+        return lines
 
     @classmethod
     def render_markdown(
@@ -113,8 +258,7 @@ class DashboardRenderer:
         """
         ticker = ticker_info.get("ticker", "UNKNOWN")
         price = ticker_info.get("current_price", 0.0)
-        chg = ticker_info.get("change_pct", 0.0)
-        chg_str = f"+{chg:.2f}%" if chg >= 0 else f"{chg:.2f}%"
+        chg_str = cls._format_pct_change(float(ticker_info.get("change_pct", 0.0)))
         action_badge = decision.get("signal_badge", "NEUTRAL")
         archetype_name = decision.get("archetype_name", "General Stock")
         macro_regime = decision.get("macro_regime", {})
@@ -125,227 +269,114 @@ class DashboardRenderer:
         csp_matrix = playbook.get("cash_secured_put_matrix", {})
         uoa_list = playbook.get("unusual_activity", [])
         warnings = playbook.get("risk_warnings", [])
-        last_trade_date = ticker_info.get(
-            "last_trade_date", datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        )
+        now_utc = datetime.now(timezone.utc)
+        last_trade_date = ticker_info.get("last_trade_date", now_utc.strftime("%Y-%m-%d"))
+        timestamp_str = now_utc.strftime("%Y-%m-%d %H:%M UTC")
 
-        timestamp_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        lines = [
+            f"# Macro Flow Stock Navigator: {ticker}",
+            "",
+            "| Metric | Value | Metric | Value |",
+            "| :--- | :--- | :--- | :--- |",
+            f"| **Current Price** | ${price:.2f} ({chg_str}) | **Stock Archetype** | {archetype_name} |",
+            f"| **Recommended Action** | {action_badge} | **Macro Alignment** | {decision.get('alignment_gauge', '')} |",
+            f"| **Macro Regime** | {macro_regime.get('name', 'Balanced Rotation')} | **Last Session Close** | {last_trade_date} |",
+            f"| **Analysis Timestamp** | {timestamp_str} | **Market Status** | Real-Time / Last Close ({last_trade_date}) |",
+            "",
+        ]
 
-        lines = []
-
-        # ---------------------------------------------------------
-        # 1. HEADER & EXECUTIVE SUMMARY
-        # ---------------------------------------------------------
-        lines.append(f"# Macro Flow Stock Navigator: {ticker}")
-        lines.append("")
-        lines.append("| Metric | Value | Metric | Value |")
-        lines.append("| :--- | :--- | :--- | :--- |")
-        lines.append(
-            f"| **Current Price** | ${price:.2f} ({chg_str}) | **Stock Archetype** | {archetype_name} |"
-        )
-        lines.append(
-            f"| **Recommended Action** | {action_badge} | **Macro Alignment** | {decision.get('alignment_gauge', '')} |"
-        )
-        lines.append(
-            f"| **Macro Regime** | {macro_regime.get('name', 'Balanced Rotation')} | **Last Session Close** | {last_trade_date} |"
-        )
-        lines.append(
-            f"| **Analysis Timestamp** | {timestamp_str} | **Market Status** | Real-Time / Last Close ({last_trade_date}) |"
-        )
-        lines.append("")
-
-        # ---------------------------------------------------------
-        # EXECUTIVE FINDING
-        # ---------------------------------------------------------
         synthesis = decision.get("unified_synthesis", {})
         if synthesis:
-            t_light = synthesis.get("traffic_light", "YELLOW LIGHT")
-            verdict = synthesis.get("verdict_headline", "")
-            comp_score = synthesis.get("composite_score", 0.0)
-            dir_title = synthesis.get("direction_title", "")
-            pillars = synthesis.get("pillars", {})
-            action = synthesis.get("plain_dollar_action", {})
-
-            lines.append("## Executive Finding")
-            lines.append("")
-            lines.append(f"### Status: **{t_light}** — {dir_title} ({comp_score:+.1f}/100)")
-            lines.append(f"> **Verdict:** {verdict}")
-            lines.append("")
-            lines.append("#### Core Health Pillars:")
-            lines.append("")
-            lines.append("| Pillar | Status | Finding |")
-            lines.append("| :--- | :--- | :--- |")
-            for p_key, p_val in pillars.items():
-                title = p_val.get("title", p_key)
-                status = p_val.get("status", "N/A")
-                expl = p_val.get("explanation", "")
+            lines.extend([
+                "## Executive Finding",
+                "",
+                f"### Status: **{synthesis.get('traffic_light', 'YELLOW LIGHT')}** — {synthesis.get('direction_title', '')} ({synthesis.get('composite_score', 0.0):+.1f}/100)",
+                f"> **Verdict:** {synthesis.get('verdict_headline', '')}",
+                "",
+                "#### Core Health Pillars:",
+                "",
+                "| Pillar | Status | Finding |",
+                "| :--- | :--- | :--- |",
+            ])
+            for p_key, p_val in synthesis.get("pillars", {}).items():
                 floor = f" (Floor: {p_val['safety_floor']})" if "safety_floor" in p_val else ""
-                lines.append(f"| **{title}** | `{status}`{floor} | {expl} |")
+                lines.append(
+                    f"| **{p_val.get('title', p_key)}** | `{p_val.get('status', 'N/A')}`{floor} | {p_val.get('explanation', '')} |"
+                )
             lines.append("")
 
+            action = synthesis.get("plain_dollar_action", {})
             if action:
-                lines.append("#### Action Plan:")
-                lines.append(f"**{action.get('headline', '')}**")
-                lines.append("")
+                lines.extend(["#### Action Plan:", f"**{action.get('headline', '')}**", ""])
                 if "directive" in action:
-                    lines.append(f"- **Directive:** `{action['directive']}`")
-                    lines.append(f"- **Upfront Cash Income:** `+${action.get('cash_collected_dollars', 0):,}`")
-                    lines.append(f"- **{action.get('rate_label', 'Return Rate')}:** `+{action.get('rate_val', 0.0):.1f}%`")
-                    lines.append(f"- **{action.get('buffer_label', 'Buffer')}:** `{action.get('buffer_val', 0.0):.1f}%`")
+                    lines.extend([
+                        f"- **Directive:** `{action['directive']}`",
+                        f"- **Upfront Cash Income:** `+${action.get('cash_collected_dollars', 0):,}`",
+                        f"- **{action.get('rate_label', 'Return Rate')}:** `+{action.get('rate_val', 0.0):.1f}%`",
+                        f"- **{action.get('buffer_label', 'Buffer')}:** `{action.get('buffer_val', 0.0):.1f}%`",
+                    ])
                 for step in action.get("steps", []):
                     lines.append(f"- {step}")
-                lines.append(f"- *Summary:* {action.get('summary', '')}")
-                lines.append("")
+                lines.extend([f"- *Summary:* {action.get('summary', '')}", ""])
 
-        # Optional Portfolio Overlay (Shares Held or Cash Collateral)
-        if shares_held > 0 or cash_available > 0:
-            lines.append("## Portfolio Positioning & Tailored Options Recommendations")
-            lines.append("")
-            if shares_held > 0:
-                num_contracts = shares_held // 100
-                remainder = shares_held % 100
-                lines.append(
-                    f"### Tailored Covered Call Strategy ({shares_held:,} Shares Held)"
-                )
-                if num_contracts > 0:
-                    lines.append(
-                        f"- **Covered Call Capacity:** `{num_contracts} contract(s)` (100 shares per contract). Remainder unhedged: `{remainder} shares`."
-                    )
-                    balanced_cc = cc_matrix.get("balanced", {})
-                    cons_cc = cc_matrix.get("conservative", {})
-                    agg_cc = cc_matrix.get("aggressive", {})
-
-                    if balanced_cc:
-                        mid_p = balanced_cc.get("mid", 0.0)
-                        prem_total = mid_p * 100.0 * num_contracts
-                        lines.append(
-                            f"- **Recommended Strike:** `${balanced_cc.get('strike', 0.0):.2f}` ({balanced_cc.get('delta', 0.0):+.2f}Δ, ~{balanced_cc.get('otm_pct', 0.0):.1f}% OTM) expiring in `{balanced_cc.get('dte', 30)}d`."
-                        )
-                        lines.append(
-                            f"- **Est. Income Generated:** `${prem_total:,.2f}` upfront cash premium (`+{balanced_cc.get('yield_unassigned', 0.0):.1f}%` annualized yield)."
-                        )
-                        lines.append(
-                            f"- **If Called Away:** Total realized gain of `+${((balanced_cc.get('strike', price) - price + mid_p) * 100.0 * num_contracts):,.2f}` (`+{balanced_cc.get('return_called_away', 0.0):.1f}%`)."
-                        )
-                        lines.append(
-                            f"- **Alternative Tiers:** Conservative Strike: `${cons_cc.get('strike', 0.0):.2f}` (`${cons_cc.get('mid', 0.0)*100*num_contracts:,.2f}` income) | Aggressive Strike: `${agg_cc.get('strike', 0.0):.2f}` (`${agg_cc.get('mid', 0.0)*100*num_contracts:,.2f}` income)."
-                        )
-                else:
-                    lines.append(
-                        f"- *Note:* Covered calls require increments of 100 shares per contract. You hold {shares_held} shares. Accumulate {100 - remainder} more shares to sell 1 covered call contract."
-                    )
-                lines.append("")
-
-            if cash_available > 0:
-                balanced_csp = csp_matrix.get("balanced", {})
-                cons_csp = csp_matrix.get("conservative", {})
-                agg_csp = csp_matrix.get("aggressive", {})
-
-                strike = balanced_csp.get("strike", price * 0.95)
-                req_per_contract = strike * 100.0
-                num_csp = int(cash_available // req_per_contract)
-                lines.append(
-                    f"### Tailored Cash-Secured Put Strategy (${cash_available:,.2f} Cash Available)"
-                )
-                if num_csp > 0:
-                    mid_p = balanced_csp.get("mid", 0.0)
-                    prem_total = mid_p * 100.0 * num_csp
-                    unused_cash = cash_available - (num_csp * req_per_contract)
-                    lines.append(
-                        f"- **Cash-Secured Put Capacity:** `{num_csp} contract(s)` at `${strike:.2f}` strike (Collateral utilized: `${num_csp * req_per_contract:,.2f}`, Unused cash: `${unused_cash:,.2f}`)."
-                    )
-                    lines.append(
-                        f"- **Target Strike:** `${strike:.2f}` ({balanced_csp.get('delta', 0.0):+.2f}Δ, ~{balanced_csp.get('otm_pct', 0.0):.1f}% discount) expiring in `{balanced_csp.get('dte', 30)}d`."
-                    )
-                    lines.append(
-                        f"- **Est. Cash Premium Harvest:** `+${prem_total:,.2f}` upfront credit (`+{balanced_csp.get('annualized_roc', 0.0):.1f}%` annualized ROC)."
-                    )
-                    lines.append(
-                        f"- **Net Effective Purchase Price if Assigned:** `${balanced_csp.get('net_cost_basis', strike - mid_p):.2f}` (`{balanced_csp.get('discount_pct', 0.0):.1f}%` discount below current market price ${price:.2f})."
-                    )
-                    lines.append(
-                        f"- **Alternative Tiers:** Conservative Strike: `${cons_csp.get('strike', 0.0):.2f}` ({int(cash_available // (cons_csp.get('strike', strike)*100))} contracts, `+{cons_csp.get('annualized_roc', 0.0):.1f}%` ROC) | Aggressive Strike: `${agg_csp.get('strike', 0.0):.2f}` (`+{agg_csp.get('annualized_roc', 0.0):.1f}%` ROC)."
-                    )
-                else:
-                    lines.append(
-                        f"- *Note:* 1 Cash-Secured Put contract at the balanced strike (${strike:.2f}) requires `${req_per_contract:,.2f}` in collateral. You have `${cash_available:,.2f}`."
-                    )
-                lines.append("")
-
-        # ---------------------------------------------------------
-        # 2. MACRO INDICATORS TABLE
-        # ---------------------------------------------------------
-        lines.append(f"## 1. Macro Cross-Asset Indicators ({len(indicators)} Ratios)")
-        lines.append("")
-        lines.append(
-            "| Indicator | Ratio Tickers | Current Value | 50-MA Status | Trend | Interpretation |"
+        lines.extend(
+            cls._render_md_portfolio_section(price, cc_matrix, csp_matrix, shares_held, cash_available)
         )
-        lines.append("| :--- | :--- | :--- | :--- | :--- | :--- |")
 
+        lines.extend([
+            f"## 1. Macro Cross-Asset Indicators ({len(indicators)} Ratios)",
+            "",
+            "| Indicator | Ratio Tickers | Current Value | 50-MA Status | Trend | Interpretation |",
+            "| :--- | :--- | :--- | :--- | :--- | :--- |",
+        ])
         for ind_id, ind in indicators.items():
-            disp_name = ind.get("display_name", ind_id)
-            ratio = ind.get("ratio_tickers", ind_id)
-            val = ind.get("current_value", 0.0)
-            ma_stat = ind.get("ma50_status", "N/A")
-            trend = ind.get("trend_signal", "Flat")
-            meaning = ind.get("market_meaning", "")
             lines.append(
-                f"| **{disp_name}** | `{ratio}` | `{val}` | {ma_stat} | {trend} | {meaning} |"
+                f"| **{ind.get('display_name', ind_id)}** | `{ind.get('ratio_tickers', ind_id)}` | `{ind.get('current_value', 0.0)}` | {ind.get('ma50_status', 'N/A')} | {ind.get('trend_signal', 'Flat')} | {ind.get('market_meaning', '')} |"
             )
-
         lines.append("")
 
-        # ---------------------------------------------------------
-        # 3. MACRO DRIVERS & SENSITIVITY
-        # ---------------------------------------------------------
-        lines.append("## 2. Macro Drivers & Sensitivity Analysis")
-        lines.append("")
-        lines.append(
-            f"- **Technical Health:** Price vs 50-MA: `{ticker_info.get('diff_ma50_pct', 0.0):+.2f}%` | 200-MA: `{ticker_info.get('diff_ma200_pct', 0.0):+.2f}%` | RSI(14): `{ticker_info.get('rsi_14', 50.0)}` | 30d Realized Vol: `{ticker_info.get('historical_vol_30d', 0.0)}%` | Beta: `{ticker_info.get('beta', 1.0)}`"
-        )
-        lines.append(f"- **Regime Context:** {macro_regime.get('summary', '')}")
-        lines.append("")
+        lines.extend([
+            "## 2. Macro Drivers & Sensitivity Analysis",
+            "",
+            f"- **Technical Health:** Price vs 50-MA: `{ticker_info.get('diff_ma50_pct', 0.0):+.2f}%` | 200-MA: `{ticker_info.get('diff_ma200_pct', 0.0):+.2f}%` | RSI(14): `{ticker_info.get('rsi_14', 50.0)}` | 30d Realized Vol: `{ticker_info.get('historical_vol_30d', 0.0)}%` | Beta: `{ticker_info.get('beta', 1.0)}`",
+            f"- **Regime Context:** {macro_regime.get('summary', '')}",
+            "",
+        ])
 
         favorable = decision.get("favorable_forces", [])
         hostile = decision.get("hostile_forces", [])
-
         if favorable:
             lines.append("**Key Macro Tailwinds (Positive Drivers):**")
-            for f in favorable:
-                lines.append(
-                    f"- **{f['indicator']} (`{f['ratio']}`)** is {f['trend']}: {f['meaning']}."
-                )
+            lines.extend(
+                f"- **{f['indicator']} (`{f['ratio']}`)** is {f['trend']}: {f['meaning']}."
+                for f in favorable
+            )
         else:
             lines.append("- *No dominant macro tailwinds detected.*")
 
         lines.append("")
         if hostile:
             lines.append("**Key Macro Headwinds (Risk Factors):**")
-            for h in hostile:
-                lines.append(
-                    f"- **{h['indicator']} (`{h['ratio']}`)** is {h['trend']}: {h['meaning']}."
-                )
+            lines.extend(
+                f"- **{h['indicator']} (`{h['ratio']}`)** is {h['trend']}: {h['meaning']}."
+                for h in hostile
+            )
         else:
             lines.append("- *No major macro headwinds detected.*")
-
         lines.append("")
 
-        # ---------------------------------------------------------
-        # MARKET MICROSTRUCTURE & PRACTITIONER SIGNALS
-        # ---------------------------------------------------------
         opt_data = ticker_info.get("options_data", {})
-        data_prov = ticker_info.get("data_provenance", {})
-        synthetic_benchmarks = data_prov.get("synthetic_benchmarks", [])
-        opt_source = opt_data.get("source", "live_yahoo")
-        has_synthetic = bool(data_prov.get("has_synthetic_data", False)) or bool(synthetic_benchmarks) or (opt_source != "live_yahoo")
+        opt_source, synthetic_benchmarks, has_synthetic = cls._summarize_provenance(ticker_info)
         if has_synthetic:
             notes = []
             if opt_source != "live_yahoo":
                 notes.append("option chain uses calibrated Black-Scholes fallback")
             if synthetic_benchmarks:
                 notes.append(f"synthetic benchmark fallback for {', '.join(synthetic_benchmarks)}")
-            lines.append(f"> **Data Provenance Notice (Partial / Synthetic Fallback):** {'; '.join(notes)}.")
-            lines.append("")
+            lines.extend([
+                f"> **Data Provenance Notice (Partial / Synthetic Fallback):** {'; '.join(notes)}.",
+                "",
+            ])
 
         short_float_val = ticker_info.get("short_float_pct")
         dtc_val = ticker_info.get("days_to_cover")
@@ -355,107 +386,64 @@ class DashboardRenderer:
         dark_pool_md = f"`{dark_pool_val:.1f}%`" if dark_pool_val is not None else "`N/A (No Live Feed)`"
         moc_md = ticker_info.get("moc_imbalance") or "Unavailable (No Live Feed)"
 
-        lines.append("## 2b. Market Microstructure, Whale Order Flow & Practitioner Signals")
-        lines.append("")
-        lines.append("| Microstructure Metric | Observed Value | Strategic Interpretation |")
-        lines.append("| :--- | :--- | :--- |")
-        lines.append(
-            f"| **Net Dealer Gamma (GEX)** | `{opt_data.get('net_gex_formatted', '$0M')}` | {opt_data.get('gamma_regime', 'Neutral')} |"
-        )
-        lines.append(
-            f"| **Gamma Flip Safety Floor** | `${opt_data.get('gamma_flip_strike', price):.2f}` | Key institutional threshold: Above = shock absorber, Below = volatility cascade |"
-        )
-        lines.append(
-            f"| **25-Delta Put/Call Skew** | `{opt_data.get('skew_25d', 2.0):+.1f}%` | {opt_data.get('skew_signal', 'Balanced')} |"
-        )
-        lines.append(
-            f"| **Retail 5Δ Call Surge** | `{opt_data.get('lottery_call_ratio', 10.0):.1f}%` | {opt_data.get('lottery_call_signal', 'Normal')} |"
-        )
-        lines.append(
-            f"| **Short Interest (% Float)** | {short_float_md} | Days to Cover: {dtc_md} |"
-        )
-        lines.append(
-            f"| **Dark Pool Volume Share** | {dark_pool_md} | Off-exchange institutional block execution (requires live tape) |"
-        )
-        lines.append(
-            f"| **Closing MOC Imbalance** | `{moc_md}` | End-of-day institutional closing auction direction |"
-        )
-        lines.append("")
+        lines.extend([
+            "## 2b. Market Microstructure, Whale Order Flow & Practitioner Signals",
+            "",
+            "| Microstructure Metric | Observed Value | Strategic Interpretation |",
+            "| :--- | :--- | :--- |",
+            f"| **Net Dealer Gamma (GEX)** | `{opt_data.get('net_gex_formatted', '$0M')}` | {opt_data.get('gamma_regime', 'Neutral')} |",
+            f"| **Gamma Flip Safety Floor** | `${opt_data.get('gamma_flip_strike', price):.2f}` | Key institutional threshold: Above = shock absorber, Below = volatility cascade |",
+            f"| **25-Delta Put/Call Skew** | `{opt_data.get('skew_25d', 2.0):+.1f}%` | {opt_data.get('skew_signal', 'Balanced')} |",
+            f"| **Retail 5Δ Call Surge** | `{opt_data.get('lottery_call_ratio', 10.0):.1f}%` | {opt_data.get('lottery_call_signal', 'Normal')} |",
+            f"| **Short Interest (% Float)** | {short_float_md} | Days to Cover: {dtc_md} |",
+            f"| **Dark Pool Volume Share** | {dark_pool_md} | Off-exchange institutional block execution (requires live tape) |",
+            f"| **Closing MOC Imbalance** | `{moc_md}` | End-of-day institutional closing auction direction |",
+            "",
+        ])
 
-        # ---------------------------------------------------------
-        # 4. OPTIONS VOLATILITY & KEY INDICATORS
-        # ---------------------------------------------------------
-        lines.append("## 3. Options Volatility & Market Indicators")
-        lines.append("")
-        lines.append("| Metric / Indicator | Value | Strategic Interpretation |")
-        lines.append("| :--- | :--- | :--- |")
-        lines.append(
-            f"| **Implied Volatility (ATM)** | `{opt_analytics.get('iv_atm', 0.0)}%` | Pricing baseline for near-term option premium |"
+        iv_rv_spread = opt_analytics.get("iv_rv_spread", 0.0)
+        iv_rv_interp = (
+            "Option premiums rich (favorable for selling)"
+            if iv_rv_spread >= 0
+            else "Option premiums lean (conservative strike selection)"
         )
-        lines.append(
-            f"| **30-Day Realized Volatility** | `{opt_analytics.get('hv_30d', 0.0)}%` | Historical asset price dispersion |"
-        )
-        lines.append(
-            f"| **IV vs RV Spread** | `{opt_analytics.get('iv_rv_spread', 0.0):+.1f}%` | {'Option premiums rich (favorable for selling)' if opt_analytics.get('iv_rv_spread', 0) >= 0 else 'Option premiums lean (conservative strike selection)'} |"
-        )
-        lines.append(
-            f"| **IV Rank & Percentile** | `{opt_analytics.get('iv_rank', 0.0)}%` / `{opt_analytics.get('iv_percentile', 0.0)}%` | Relative IV positioning across 52-week envelope |"
-        )
-        lines.append(
-            f"| **Put/Call Ratio (Vol / OI)** | `{opt_analytics.get('pcr_volume', 1.0)}` / `{opt_analytics.get('pcr_open_interest', 1.0)}` | Institutional hedging vs call speculation sentiment |"
-        )
-        lines.append(
-            f"| **Max Pain Theory Strike** | `${opt_analytics.get('max_pain_strike', price):.2f}` | Strike where total option expiration value is minimized |"
-        )
-        lines.append(
-            f"| **30-Day Expected Move (±1σ)** | `±${opt_analytics.get('expected_move_30d', 0.0):.2f} (±{opt_analytics.get('expected_move_pct', 0.0):.1f}%)` | Target range: `${opt_analytics.get('expected_move_lower', 0.0):.2f} – ${opt_analytics.get('expected_move_upper', 0.0):.2f}` |"
-        )
-        lines.append("")
+        lines.extend([
+            "## 3. Options Volatility & Market Indicators",
+            "",
+            "| Metric / Indicator | Value | Strategic Interpretation |",
+            "| :--- | :--- | :--- |",
+            f"| **Implied Volatility (ATM)** | `{opt_analytics.get('iv_atm', 0.0)}%` | Pricing baseline for near-term option premium |",
+            f"| **30-Day Realized Volatility** | `{opt_analytics.get('hv_30d', 0.0)}%` | Historical asset price dispersion |",
+            f"| **IV vs RV Spread** | `{iv_rv_spread:+.1f}%` | {iv_rv_interp} |",
+            f"| **IV Rank & Percentile** | `{opt_analytics.get('iv_rank', 0.0)}%` / `{opt_analytics.get('iv_percentile', 0.0)}%` | Relative IV positioning across 52-week envelope |",
+            f"| **Put/Call Ratio (Vol / OI)** | `{opt_analytics.get('pcr_volume', 1.0)}` / `{opt_analytics.get('pcr_open_interest', 1.0)}` | Institutional hedging vs call speculation sentiment |",
+            f"| **Max Pain Theory Strike** | `${opt_analytics.get('max_pain_strike', price):.2f}` | Strike where total option expiration value is minimized |",
+            f"| **30-Day Expected Move (±1σ)** | `±${opt_analytics.get('expected_move_30d', 0.0):.2f} (±{opt_analytics.get('expected_move_pct', 0.0):.1f}%)` | Target range: `${opt_analytics.get('expected_move_lower', 0.0):.2f} – ${opt_analytics.get('expected_move_upper', 0.0):.2f}` |",
+            "",
+            "## 4. Options Selling Playbook: Covered Calls & Cash-Secured Puts",
+            "",
+            f"### Recommended Primary Focus: **{tactical.get('strategy', 'Neutral Options Overlay')}**",
+            f"*{tactical.get('rationale', '')}*",
+            "",
+            "### A. Covered Call Screener Matrix (Long Stock + Sell Call)",
+            "| Tier | Target Δ | Strike | Mid Price | OTM % | Ann. Yield (Unassigned) | Total Return (Called) | Downside Buffer | DTE |",
+            "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
+        ])
 
-        # ---------------------------------------------------------
-        # 5. COVERED CALL & CASH-SECURED PUT SCREENER MATRICES
-        # ---------------------------------------------------------
-        lines.append("## 4. Options Selling Playbook: Covered Calls & Cash-Secured Puts")
-        lines.append("")
-        lines.append(
-            f"### Recommended Primary Focus: **{tactical.get('strategy', 'Neutral Options Overlay')}**"
-        )
-        lines.append(f"*{tactical.get('rationale', '')}*")
-        lines.append("")
-
-        # Covered Call Screener Table
-        lines.append("### A. Covered Call Screener Matrix (Long Stock + Sell Call)")
-        lines.append(
-            "| Tier | Target Δ | Strike | Mid Price | OTM % | Ann. Yield (Unassigned) | Total Return (Called) | Downside Buffer | DTE |"
-        )
-        lines.append("| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |")
-        for tier_key, tier_title in [
-            ("conservative", "Conservative (0.20Δ)"),
-            ("balanced", "Balanced (0.30Δ)"),
-            ("aggressive", "Aggressive (0.40Δ)"),
-        ]:
+        for tier_key, tier_title in _OPTION_TIERS:
             c = cc_matrix.get(tier_key, {})
             if c:
                 lines.append(
                     f"| **{tier_title}** | `{c.get('delta', 0.0):+.2f}` | `${c.get('strike', 0.0):.2f}` | `${c.get('mid', 0.0):.2f}` | `+{c.get('otm_pct', 0.0):.1f}%` | `+{c.get('yield_unassigned', 0.0):.1f}%` | `+{c.get('return_called_away', 0.0):.1f}%` | `+{c.get('downside_protection', 0.0):.1f}%` | `{c.get('dte', 30)}d` |"
                 )
-        lines.append("")
 
-        # Cash-Secured Put Screener Table
-        lines.append(
-            "### B. Cash-Secured Put Screener Matrix (Sell Put + Cash Collateral)"
-        )
-        lines.append(
-            "| Tier | Target Δ | Strike | Mid Price | OTM % | Required Collateral | Net Cost Basis | Discount vs Spot | Ann. ROC | DTE |"
-        )
-        lines.append(
-            "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |"
-        )
-        for tier_key, tier_title in [
-            ("conservative", "Conservative (0.20Δ)"),
-            ("balanced", "Balanced (0.30Δ)"),
-            ("aggressive", "Aggressive (0.40Δ)"),
-        ]:
+        lines.extend([
+            "",
+            "### B. Cash-Secured Put Screener Matrix (Sell Put + Cash Collateral)",
+            "| Tier | Target Δ | Strike | Mid Price | OTM % | Required Collateral | Net Cost Basis | Discount vs Spot | Ann. ROC | DTE |",
+            "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
+        ])
+        for tier_key, tier_title in _OPTION_TIERS:
             p = csp_matrix.get(tier_key, {})
             if p:
                 lines.append(
@@ -463,46 +451,31 @@ class DashboardRenderer:
                 )
         lines.append("")
 
-        # ---------------------------------------------------------
-        # 6. UNUSUAL OPTION ACTIVITY
-        # ---------------------------------------------------------
         if uoa_list:
-            lines.append(
-                "## 5. Unusual Option Activity & Institutional Flow Detection"
-            )
-            lines.append("")
-            lines.append(
-                "| Type | Strike | Volume | Open Int | Vol/OI | Est. Dollar Flow | Institutional Sentiment |"
-            )
-            lines.append("| :--- | :--- | :--- | :--- | :--- | :--- | :--- |")
+            lines.extend([
+                "## 5. Unusual Option Activity & Institutional Flow Detection",
+                "",
+                "| Type | Strike | Volume | Open Int | Vol/OI | Est. Dollar Flow | Institutional Sentiment |",
+                "| :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
+            ])
             for uoa in uoa_list:
                 lines.append(
                     f"| **{uoa.get('option_type')}** | `${uoa.get('strike', 0.0):.2f}` | `{uoa.get('volume', 0):,}` | `{uoa.get('open_interest', 0):,}` | `{uoa.get('vol_oi_ratio', 0.0):.1f}x` | `${uoa.get('dollar_flow', 0.0):,.0f}` | {uoa.get('sentiment', 'Flow Sweep')} |"
                 )
             lines.append("")
 
-        # ---------------------------------------------------------
-        # 7. RISK CONSIDERATIONS
-        # ---------------------------------------------------------
-        lines.append("## 6. Execution Rules & Risk Considerations")
-        lines.append(
-            f"- **Target DTE Window:** `{tactical.get('target_dte', '30-45 DTE')}` for optimal theta acceleration."
-        )
-        lines.append(
-            f"- **Profit Target Rule:** Close position at `{tactical.get('profit_target', '50% of credit')}` captured."
-        )
-        lines.append(
-            f"- **Stop Loss / Defensive Rule:** `{tactical.get('stop_loss_rule', '2x credit')}` or roll out in time upon test."
-        )
-        for w in warnings:
-            lines.append(f"- {w}")
-
-        lines.append("")
-        lines.append("---")
-        lines.append(
-            "*Disclaimer: Macro Flow Stock Navigator is an analytical decision-support tool. Not personalized financial advice. Always verify live order book liquidity and portfolio margin before trading.*"
-        )
-
+        lines.extend([
+            "## 6. Execution Rules & Risk Considerations",
+            f"- **Target DTE Window:** `{tactical.get('target_dte', '30-45 DTE')}` for optimal theta acceleration.",
+            f"- **Profit Target Rule:** Close position at `{tactical.get('profit_target', '50% of credit')}` captured.",
+            f"- **Stop Loss / Defensive Rule:** `{tactical.get('stop_loss_rule', '2x credit')}` or roll out in time upon test.",
+        ])
+        lines.extend(f"- {w}" for w in warnings)
+        lines.extend([
+            "",
+            "---",
+            "*Disclaimer: Macro Flow Stock Navigator is an analytical decision-support tool. Not personalized financial advice. Always verify live order book liquidity and portfolio margin before trading.*",
+        ])
         return "\n".join(lines)
 
     @staticmethod
@@ -618,11 +591,10 @@ class DashboardRenderer:
         ticker = ticker_info.get("ticker", "UNKNOWN")
         price = float(ticker_info.get("current_price", 0.0))
         chg = float(ticker_info.get("change_pct", 0.0))
-        chg_str = f"+{chg:.2f}%" if chg >= 0 else f"{chg:.2f}%"
+        chg_str = cls._format_pct_change(chg)
         chg_class = "state-positive" if chg >= 0 else "state-critical"
-        last_trade_date = ticker_info.get(
-            "last_trade_date", datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        )
+        now_utc = datetime.now(timezone.utc)
+        last_trade_date = ticker_info.get("last_trade_date", now_utc.strftime("%Y-%m-%d"))
 
         action_badge = decision.get("signal_badge", "NEUTRAL")
         archetype_key = decision.get("archetype_key", "MEGA_CAP_TECH")
@@ -645,17 +617,7 @@ class DashboardRenderer:
             "price_history", {"dates": [], "prices": [], "ma50": [], "ma200": []}
         )
 
-        # Compute empirical dataset provenance & validation records
-        data_prov = ticker_info.get("data_provenance", {})
-        synthetic_benchmarks = data_prov.get("synthetic_benchmarks", [])
-        options_source = ticker_info.get("options_data", {}).get(
-            "source", "live_yahoo"
-        )
-        has_synthetic = (
-            bool(data_prov.get("has_synthetic_data", False))
-            or bool(synthetic_benchmarks)
-            or (options_source != "live_yahoo")
-        )
+        options_source, synthetic_benchmarks, has_synthetic = cls._summarize_provenance(ticker_info)
         options_source_label = (
             "Yahoo Finance v7 Live Options Feed"
             if options_source == "live_yahoo"
@@ -685,10 +647,8 @@ class DashboardRenderer:
         total_nodes = num_indicators + 4
 
         checksum_payload = f"{ticker}:{price}:{last_trade_date}:{decision.get('alignment_score', 0.0)}:{valid_indicators_count}"
-        dataset_checksum = hashlib.sha256(checksum_payload.encode("utf-8")).hexdigest()[
-            :16
-        ]
-        generated_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+        dataset_checksum = hashlib.sha256(checksum_payload.encode("utf-8")).hexdigest()[:16]
+        generated_utc = now_utc.strftime("%Y-%m-%d %H:%M:%S UTC")
 
         provenance_data = {
             "dataset_id": f"MFSN-{ticker}-{last_trade_date.replace('-', '')}",
@@ -704,38 +664,23 @@ class DashboardRenderer:
             "system_theme": system_theme,
         }
 
-        # Serialize datasets safely for JS <script> embedding
+        # Omit unfiltered raw options_data from the HTML bundle (JS reads PLAYBOOK_DATA.options_chain).
+        ticker_for_html = {k: v for k, v in ticker_info.items() if k != "options_data"}
         indicators_json = _safe_json_for_script(indicators)
-        history_json = _safe_json_for_script(price_history)
         decision_json = _safe_json_for_script(decision)
-        ticker_json = _safe_json_for_script(ticker_info)
-        playbook_json = _safe_json_for_script(playbook)
-        provenance_json = _safe_json_for_script(provenance_data)
+        ticker_json = _safe_json_for_script(ticker_for_html)
 
-        first_ind_key = list(indicators.keys())[0] if indicators else "NDX_SPX"
+        first_ind_key = next(iter(indicators), "NDX_SPX")
         first_ind_key_js = _safe_json_for_script(first_ind_key)
         first_ind = indicators.get(first_ind_key, {})
         first_name = first_ind.get("display_name", first_ind_key)
         first_ratio = first_ind.get("ratio_tickers", first_ind_key)
         first_val_str = f"{first_ind.get('current_value', 0.0)} ({first_ind.get('ma50_status', 'N/A')})"
         first_pctl_str = f"{first_ind.get('percentile_90d', 50.0):.1f}% ({first_ind.get('trend_signal', 'Neutral')})"
-        first_meaning = (
-            f"{first_name} ({first_ratio}): {first_ind.get('market_meaning', '')}"
-        )
+        first_meaning = f"{first_name} ({first_ratio}): {first_ind.get('market_meaning', '')}"
         first_trend = first_ind.get("trend_signal", "Neutral")
-        first_status_class = (
-            "trend-bullish"
-            if "Above" in first_ind.get("ma50_status", "")
-            or "Rising" in first_trend
-            else (
-                "trend-bearish"
-                if "Below" in first_ind.get("ma50_status", "")
-                or "Falling" in first_trend
-                else "trend-neutral"
-            )
-        )
+        first_status_class, _ = cls._classify_indicator_status(first_ind)
 
-        # Build Tab 2 Indicator Cells, Tab 3 Sparkline Cells, and Focus Selector Pills
         ind_cards_html = []
         ind_chart_cards_html = []
         macro_pills_html = []
@@ -749,31 +694,12 @@ class DashboardRenderer:
             ma50_val = float(ind.get("ma50", 0.0))
             diff_ma50 = float(ind.get("diff_ma50_pct", 0.0))
             ma_stat = _esc(ind.get("ma50_status", "N/A"))
-            trend_raw = str(ind.get("trend_signal", "Flat"))
-            trend = _esc(trend_raw)
+            trend = _esc(str(ind.get("trend_signal", "Flat")))
             meaning = _esc(ind.get("market_meaning", ""))
             percentile = float(ind.get("percentile_90d", 50.0))
             slope_pct = float(ind.get("slope_pct", 0.0))
             samples_n = len(ind.get("history", []))
-
-            status_class = (
-                "trend-bullish"
-                if "Above" in str(ind.get("ma50_status", "")) or "Rising" in trend_raw
-                else (
-                    "trend-bearish"
-                    if "Below" in str(ind.get("ma50_status", "")) or "Falling" in trend_raw
-                    else "trend-neutral"
-                )
-            )
-            bar_color = (
-                "var(--viz-emerald)"
-                if status_class == "trend-bullish"
-                else (
-                    "var(--viz-rose)"
-                    if status_class == "trend-bearish"
-                    else "var(--viz-teal)"
-                )
-            )
+            status_class, bar_color = cls._classify_indicator_status(ind)
 
             ind_cards_html.append(
                 f"""
@@ -854,8 +780,8 @@ class DashboardRenderer:
             """
             )
 
-            val_badge = "trend-bullish" if samples_n >= 20 else "trend-neutral"
-            val_state_label = "VALIDATED" if samples_n >= 20 else "PARTIAL"
+            validation_badge = "trend-bullish" if samples_n >= 20 else "trend-neutral"
+            validation_label = "VALIDATED" if samples_n >= 20 else "PARTIAL"
             validation_rows_html.append(
                 f"""
             <tr>
@@ -866,7 +792,7 @@ class DashboardRenderer:
                 <td class="font-mono">{val:.4f}</td>
                 <td class="font-mono">{ma50_val:.4f} ({diff_ma50:+.2f}%)</td>
                 <td class="font-mono">{percentile:.1f}%</td>
-                <td><span class="badge {val_badge}">{val_state_label}</span></td>
+                <td><span class="badge {validation_badge}">{validation_label}</span></td>
             </tr>
             """
             )
@@ -876,13 +802,8 @@ class DashboardRenderer:
         macro_pill_buttons_rendered = "\n".join(macro_pills_html)
         validation_rows_rendered = "\n".join(validation_rows_html)
 
-        # Covered Call Matrix Rows
         cc_rows_html = []
-        for tier_key, tier_title in [
-            ("conservative", "Conservative (0.20Δ)"),
-            ("balanced", "Balanced (0.30Δ)"),
-            ("aggressive", "Aggressive (0.40Δ)"),
-        ]:
+        for tier_key, tier_title in _OPTION_TIERS:
             c = cc_matrix.get(tier_key, {})
             if c:
                 cc_rows_html.append(
@@ -907,13 +828,8 @@ class DashboardRenderer:
                 )
         cc_rows_rendered = "\n".join(cc_rows_html)
 
-        # Cash-Secured Put Matrix Rows
         csp_rows_html = []
-        for tier_key, tier_title in [
-            ("conservative", "Conservative (0.20Δ)"),
-            ("balanced", "Balanced (0.30Δ)"),
-            ("aggressive", "Aggressive (0.40Δ)"),
-        ]:
+        for tier_key, tier_title in _OPTION_TIERS:
             p = csp_matrix.get(tier_key, {})
             if p:
                 csp_rows_html.append(
@@ -939,14 +855,9 @@ class DashboardRenderer:
                 )
         csp_rows_rendered = "\n".join(csp_rows_html)
 
-        # Unusual Option Activity Rows
         uoa_rows_html = []
         for uoa in uoa_list:
-            type_class = (
-                "trend-bullish"
-                if uoa.get("option_type") == "CALL"
-                else "trend-bearish"
-            )
+            type_class = "trend-bullish" if uoa.get("option_type") == "CALL" else "trend-bearish"
             uoa_rows_html.append(
                 f"""
             <tr>
@@ -967,48 +878,42 @@ class DashboardRenderer:
             else "<tr><td colspan='8' class='text-muted-center'>No unusual option volume anomalies detected in active session.</td></tr>"
         )
 
-        # Live Option Chain Rows
+        chain_items = sorted(
+            itertools.chain(
+                (("CALL", c) for c in opt_chain.get("calls", [])),
+                (("PUT", p) for p in opt_chain.get("puts", [])),
+            ),
+            key=lambda item: item[1].get("strike", 0.0),
+        )
         chain_rows_html = []
-        all_calls = opt_chain.get("calls", [])
-        all_puts = opt_chain.get("puts", [])
-
-        chain_items = []
-        for c in all_calls:
-            chain_items.append({"type": "CALL", "data": c})
-        for p in all_puts:
-            chain_items.append({"type": "PUT", "data": p})
-        chain_items.sort(key=lambda x: x["data"].get("strike", 0.0))
-
-        for item in chain_items:
-            t = item["type"]
-            d = item["data"]
-            strike = float(d.get("strike", 0.0))
-            bid = float(d.get("bid", 0.0))
-            ask = float(d.get("ask", 0.0))
-            mid = float(d.get("mid", d.get("lastPrice", 0.0)))
-            delta = float(d.get("delta", 0.0))
-            theta = float(d.get("theta", 0.0))
-            vol = int(d.get("volume", 0))
-            oi = int(d.get("openInterest", 0))
-            vol_oi = float(d.get("vol_oi_ratio", 0.0))
-            iv = float(d.get("impliedVolatility", 0.0))
-            itm = bool(d.get("inTheMoney", False))
+        for opt_type, contract in chain_items:
+            strike = float(contract.get("strike", 0.0))
+            bid = float(contract.get("bid", 0.0))
+            ask = float(contract.get("ask", 0.0))
+            mid = float(contract.get("mid", contract.get("lastPrice", 0.0)))
+            delta = float(contract.get("delta", 0.0))
+            theta = float(contract.get("theta", 0.0))
+            vol = int(contract.get("volume", 0))
+            oi = int(contract.get("openInterest", 0))
+            vol_oi = float(contract.get("vol_oi_ratio", 0.0))
+            iv = float(contract.get("impliedVolatility", 0.0))
+            itm = bool(contract.get("inTheMoney", False))
             itm_str = "ITM" if itm else "OTM"
             itm_badge = (
                 "trend-bearish"
-                if (itm and t == "PUT") or (not itm and t == "CALL")
+                if (itm and opt_type == "PUT") or (not itm and opt_type == "CALL")
                 else "trend-bullish"
             )
-            t_badge = "trend-bullish" if t == "CALL" else "trend-bearish"
+            type_badge = "trend-bullish" if opt_type == "CALL" else "trend-bearish"
             near_pct = abs((strike - price) / price) * 100.0 if price > 0 else 0.0
             near_class = "chain-row-ntm" if near_pct <= 10.0 else ""
-            strategy_mode = "CC" if t == "CALL" else "CSP"
+            strategy_mode = "CC" if opt_type == "CALL" else "CSP"
             vol_oi_class = "state-warning" if vol_oi >= 1.5 else ""
 
             chain_rows_html.append(
                 f"""
-            <tr class="chain-row {near_class}" data-type="{t}" data-near="{'true' if near_pct <= 10.0 else 'false'}">
-                <td><span class="badge {t_badge}">{t}</span></td>
+            <tr class="chain-row {near_class}" data-type="{opt_type}" data-near="{'true' if near_pct <= 10.0 else 'false'}">
+                <td><span class="badge {type_badge}">{opt_type}</span></td>
                 <td class="font-mono"><b>${strike:.2f}</b></td>
                 <td class="font-mono">${bid:.2f}</td>
                 <td class="font-mono">${ask:.2f}</td>
@@ -1030,53 +935,25 @@ class DashboardRenderer:
             )
         chain_rows_rendered = "\n".join(chain_rows_html)
 
-        # Default simulator initial strike and premium
         init_cc = cc_matrix.get("balanced", {}) or cc_matrix.get("conservative", {})
         init_strike = float(init_cc.get("strike", round(price * 1.05, 1)))
         init_premium = float(init_cc.get("mid", round(price * 0.025, 2)))
 
-        signal_badge_class = (
-            "badge-signal-buy"
-            if "BUY" in action_badge or "ACCUMULATE" in action_badge
-            else (
-                "badge-signal-sell"
-                if "SELL" in action_badge or "REDUCE" in action_badge
-                else "badge-signal-neutral"
-            )
-        )
+        signal_badge_class = cls._classify_signal_badge(action_badge)
         iv_rv_spread_val = float(opt_analytics.get("iv_rv_spread", 0.0))
         iv_rv_class = "state-positive" if iv_rv_spread_val >= 0 else "state-warning"
 
-        tailwinds_html = (
-            "".join(
-                [
-                    f'<div class="force-item"><span class="force-tag font-mono state-positive">{_esc(f["ratio"])}</span><div><div class="force-title">{_esc(f["indicator"])} <span class="font-mono text-muted-xs">({_esc(f["trend"])}, {f.get("impact_score", 0.0):+.2f})</span></div><div class="force-desc">{_esc(f["meaning"])}</div></div></div>'
-                    for f in favorable
-                ]
-            )
-            if favorable
-            else '<div class="text-muted-xs">No dominant macro tailwinds active in current session.</div>'
+        tailwinds_html = cls._render_force_items(
+            favorable, "state-positive", "No dominant macro tailwinds active in current session."
         )
-
-        headwinds_html = (
-            "".join(
-                [
-                    f'<div class="force-item"><span class="force-tag font-mono state-critical">{_esc(h["ratio"])}</span><div><div class="force-title">{_esc(h["indicator"])} <span class="font-mono text-muted-xs">({_esc(h["trend"])}, {h.get("impact_score", 0.0):+.2f})</span></div><div class="force-desc">{_esc(h["meaning"])}</div></div></div>'
-                    for h in hostile
-                ]
-            )
-            if hostile
-            else '<div class="text-muted-xs">No major macro headwinds active in current session.</div>'
+        headwinds_html = cls._render_force_items(
+            hostile, "state-critical", "No major macro headwinds active in current session."
         )
-
         warnings_html = "".join(
-            [
-                f'<div class="rule-row"><span class="font-mono state-warning">[RISK]</span><span>{_esc(w)}</span></div>'
-                for w in warnings
-            ]
+            f'<div class="rule-row"><span class="font-mono state-warning">[RISK]</span><span>{_esc(w)}</span></div>'
+            for w in warnings
         )
 
-        # Optional Portfolio Positioning Card when --shares or --cash is provided
         portfolio_pos = cls._build_portfolio_positioning(
             price=price,
             cc_matrix=cc_matrix,
@@ -1116,7 +993,6 @@ class DashboardRenderer:
             </div>
         </section>"""
 
-        # Extract Executive Finding Synthesis
         synthesis = decision.get("unified_synthesis", {})
         traffic_light = _esc(synthesis.get("traffic_light", "YELLOW LIGHT"))
         traffic_color = _esc(synthesis.get("traffic_color", "#D97706"))
@@ -1129,7 +1005,6 @@ class DashboardRenderer:
         p3 = pillars.get("crowd_mood", {})
         p4 = pillars.get("smart_money", {})
         action_data = synthesis.get("plain_dollar_action", {})
-        action_headline = _esc(action_data.get("headline", "Disciplined Positioning"))
         action_directive = _esc(action_data.get("directive", "Maintain disciplined posture"))
         action_cash = action_data.get("cash_collected_dollars", 0)
         action_rate_val = action_data.get("rate_val", 0.0)
@@ -1138,15 +1013,11 @@ class DashboardRenderer:
         action_buffer_label = _esc(action_data.get("buffer_label", "Buffer"))
         action_summary = _esc(action_data.get("summary", ""))
 
-        # Options Microstructure & Practitioner Fields
         opt_data = ticker_info.get("options_data", {})
         net_gex_str = _esc(opt_data.get("net_gex_formatted", "$0M"))
         gamma_flip_str = f"${opt_data.get('gamma_flip_strike', price):.2f}"
-        gamma_regime_str = _esc(opt_data.get("gamma_regime", "NEUTRAL"))
         skew_25d_str = f"{opt_data.get('skew_25d', 2.0):+.1f}%"
-        skew_signal_str = _esc(opt_data.get("skew_signal", "Balanced"))
         lottery_ratio_str = f"{opt_data.get('lottery_call_ratio', 10.0):.1f}%"
-        lottery_signal_str = _esc(opt_data.get("lottery_call_signal", "Normal Flow"))
         short_float_val = ticker_info.get("short_float_pct")
         dtc_val = ticker_info.get("days_to_cover")
         dark_pool_val = ticker_info.get("dark_pool_ratio_pct")
@@ -1273,7 +1144,6 @@ class DashboardRenderer:
         .state-warning {{ color: var(--viz-amber); }}
         .state-critical {{ color: var(--viz-rose); }}
         .state-nominal {{ color: var(--viz-teal); }}
-        .state-comparison {{ color: var(--viz-indigo); }}
 
         .text-muted-xs {{
             font-size: 11.5px;
@@ -1322,11 +1192,6 @@ class DashboardRenderer:
             letter-spacing: -0.01em;
             color: var(--text-primary);
             line-height: 1.1;
-        }}
-
-        .brand-subtitle {{
-            font-size: 12px;
-            color: var(--text-secondary);
         }}
 
         .header-actions {{
@@ -1578,8 +1443,7 @@ class DashboardRenderer:
             margin-bottom: 16px;
         }}
 
-        .bento-pane,
-        .card {{
+        .bento-pane {{
             background-color: var(--bg-surface);
             border: 1px solid var(--border-color);
             border-radius: var(--radius-pane);
@@ -1588,14 +1452,12 @@ class DashboardRenderer:
         }}
 
         .grid-2 > .bento-pane,
-        .grid-2 > .card,
         .grid-3 > .bento-pane,
         .grid-4 > .bento-pane {{
             margin-bottom: 0;
         }}
 
-        .pane-header,
-        .card-header {{
+        .pane-header {{
             display: flex;
             justify-content: space-between;
             align-items: flex-start;
@@ -1605,8 +1467,7 @@ class DashboardRenderer:
             border-bottom: 1px solid var(--border-color);
         }}
 
-        .pane-title,
-        .card-title {{
+        .pane-title {{
             font-family: var(--font-serif);
             font-size: 20px;
             font-weight: 400;
@@ -1622,8 +1483,7 @@ class DashboardRenderer:
             color: var(--text-primary);
         }}
 
-        .pane-desc,
-        .card-desc {{
+        .pane-desc {{
             font-size: 12px;
             color: var(--text-secondary);
             margin-top: 2px;
@@ -3038,10 +2898,9 @@ class DashboardRenderer:
         let CURRENT_PRICE = {price};
         let TICKER_INFO = {ticker_json};
         let INDICATORS_DATA = {indicators_json};
-        let HISTORY_DATA = {history_json};
+        let HISTORY_DATA = TICKER_INFO.price_history || {{dates: [], prices: [], ma50: [], ma200: []}};
         let DECISION_DATA = {decision_json};
-        let PLAYBOOK_DATA = {playbook_json};
-        let PROVENANCE_DATA = {provenance_json};
+        let PLAYBOOK_DATA = DECISION_DATA.options_playbook || {{}};
         const SYSTEM_THEME_FALLBACK = "{system_theme}";
 
         // Semantic Data Visualization Palette (DESIGN.md §5)
@@ -3117,7 +2976,6 @@ class DashboardRenderer:
             currentThemeMode = mode;
             try {{
                 localStorage.setItem("mf_theme_mode", mode);
-                localStorage.setItem("mf_theme", mode === "system" ? resolveSystemTheme() : mode);
             }} catch (e) {{}}
 
             const resolved = mode === "system" ? resolveSystemTheme() : mode;
@@ -3149,10 +3007,6 @@ class DashboardRenderer:
                 renderAllNativeCharts();
             }}
             updateSimPayoff();
-        }}
-
-        function applyTheme(theme) {{
-            setThemeMode(theme);
         }}
 
         function toggleTheme() {{

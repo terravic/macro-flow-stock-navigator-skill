@@ -4,11 +4,14 @@ Retrieves real-time and historical market data for macro ratio indicators
 and target stock equities.
 """
 
-import os
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+import itertools
 import math
+from statistics import NormalDist
+from typing import Dict, Any, List, Optional, Tuple
 import urllib.parse
-from datetime import datetime, timezone
-from typing import Dict, Any, Optional, Tuple
+
 import numpy as np
 import pandas as pd
 import requests
@@ -16,8 +19,101 @@ import requests
 from src.config import (
     INDICATOR_TICKERS,
     TICKER_ARCHETYPE_LOOKUP,
-    STOCK_ARCHETYPES
+    STOCK_ARCHETYPES,
 )
+
+_STD_NORMAL = NormalDist()
+_SYNTHETIC_BENCHMARK_DEFAULTS = {
+    "RSP": 165.0, "GLD": 220.0, "QQQ": 450.0, "IWM": 205.0,
+    "SPHB": 88.0, "SPLV": 66.0, "XLY": 185.0, "XLP": 78.0,
+    "VIX": 15.0, "SPX": 5000.0, "COPX": 74.0, "HYG": 77.0,
+    "LQD": 104.0, "TIP": 106.0, "IEF": 91.0, "XBI": 150.0,
+    "XLV": 179.0, "PKG": 253.0, "VIX9D": 17.5,
+}
+
+
+def _resolve_yahoo_range(lookback_days: int) -> str:
+    if lookback_days <= 252:
+        return "1y"
+    if lookback_days <= 504:
+        return "2y"
+    return "5y"
+
+
+def _build_option_contract(
+    *,
+    strike: float,
+    bid: float,
+    ask: float,
+    mid: float,
+    last_price: float,
+    volume: int,
+    open_interest: int,
+    implied_volatility_pct: float,
+    in_the_money: bool,
+    delta: float,
+    theta: float,
+    gamma: float,
+    vol_oi_ratio: float,
+    contract_symbol: str,
+) -> Dict[str, Any]:
+    return {
+        "strike": strike,
+        "bid": bid,
+        "ask": ask,
+        "mid": mid,
+        "lastPrice": last_price,
+        "volume": volume,
+        "openInterest": open_interest,
+        "impliedVolatility": implied_volatility_pct,
+        "inTheMoney": in_the_money,
+        "delta": delta,
+        "theta": theta,
+        "gamma": gamma,
+        "vol_oi_ratio": vol_oi_ratio,
+        "contractSymbol": contract_symbol,
+    }
+
+
+def _black_scholes_prices_and_greeks(
+    spot: float,
+    strike: float,
+    t: float,
+    sigma: float,
+    r: float = 0.045,
+) -> Tuple[float, float, float, float, float, float, float]:
+    """
+    Computes Black-Scholes call/put prices and Greeks in one pass:
+    (call_price, put_price, delta_call, delta_put, theta_call, theta_put, gamma).
+    """
+    sqrt_t = math.sqrt(t)
+    sigma_sqrt_t = sigma * sqrt_t
+    d1 = (math.log(spot / strike) + (r + 0.5 * sigma * sigma) * t) / sigma_sqrt_t
+    d2 = d1 - sigma_sqrt_t
+
+    nd1 = _STD_NORMAL.cdf(d1)
+    nd2 = _STD_NORMAL.cdf(d2)
+    pdf_d1 = _STD_NORMAL.pdf(d1)
+    disc_strike = strike * math.exp(-r * t)
+
+    call_price = max(0.05, spot * nd1 - disc_strike * nd2)
+    put_price = max(0.05, disc_strike * (1.0 - nd2) - spot * (1.0 - nd1))
+
+    theta_common = -spot * pdf_d1 * sigma / (2.0 * sqrt_t)
+    theta_call = (theta_common - r * disc_strike * nd2) / 365.0
+    theta_put = (theta_common + r * disc_strike * (1.0 - nd2)) / 365.0
+    gamma = pdf_d1 / (spot * sigma_sqrt_t)
+
+    return (
+        call_price,
+        put_price,
+        round(nd1, 2),
+        round(nd1 - 1.0, 2),
+        round(theta_call, 3),
+        round(theta_put, 3),
+        round(gamma, 5),
+    )
+
 
 class MarketDataFetcher:
     """
@@ -25,28 +121,7 @@ class MarketDataFetcher:
     and macroeconomic ratio benchmarks.
     """
 
-    MACRO_SYMBOLS = {
-        "RSP": "RSP",
-        "SPY": "SPY",
-        "GLD": "GLD",
-        "QQQ": "QQQ",
-        "IWM": "IWM",
-        "SPHB": "SPHB",
-        "SPLV": "SPLV",
-        "XLY": "XLY",
-        "XLP": "XLP",
-        "VIX": "^VIX",
-        "SPX": "^GSPC",
-        "COPX": "COPX",
-        "HYG": "HYG",
-        "LQD": "LQD",
-        "TIP": "TIP",
-        "IEF": "IEF",
-        "XBI": "XBI",
-        "XLV": "XLV",
-        "PKG": "PKG",
-        "VIX9D": "^VIX9D",
-    }
+    MACRO_SYMBOLS = dict(INDICATOR_TICKERS)
 
     def __init__(self, request_timeout: int = 12):
         self.timeout = request_timeout
@@ -69,29 +144,62 @@ class MarketDataFetcher:
             )
             if response.status_code != 200:
                 return None
-            data = response.json()
-            result = data.get("chart", {}).get("result")
+            result = response.json().get("chart", {}).get("result")
             if not result:
                 return None
-            
+
             timestamps = result[0].get("timestamp", [])
-            indicators = result[0].get("indicators", {}).get("quote", [{}])[0]
-            closes = indicators.get("close", [])
-            
+            quotes = result[0].get("indicators", {}).get("quote", [{}])
+            closes = quotes[0].get("close", []) if quotes else []
             if not timestamps or not closes:
                 return None
-            
-            dates = [datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d") for ts in timestamps]
-            clean_pairs = [(d, float(c)) for d, c in zip(dates, closes) if c is not None and not np.isnan(c)]
+
+            clean_pairs = [
+                (ts, float(c))
+                for ts, c in zip(timestamps, closes)
+                if c is not None and not np.isnan(c)
+            ]
             if not clean_pairs:
                 return None
-            
-            dates_clean, closes_clean = zip(*clean_pairs)
-            series = pd.Series(closes_clean, index=pd.to_datetime(dates_clean)).sort_index()
-            series = series[~series.index.duplicated(keep="last")]
+
+            ts_clean, closes_clean = zip(*clean_pairs)
+            utc_dates = pd.to_datetime(ts_clean, unit="s", utc=True).normalize().tz_localize(None)
+            series = pd.Series(closes_clean, index=utc_dates).sort_index()
+            if not series.index.is_unique:
+                series = series[~series.index.duplicated(keep="last")]
             return series
         except Exception:
             return None
+
+    @staticmethod
+    def _fetch_series_from_yfinance(ticker: str, range_str: str) -> Optional[pd.Series]:
+        try:
+            import yfinance as yf
+            df_ticker = yf.download(ticker, period=range_str, progress=False, auto_adjust=True)
+            if df_ticker.empty or "Close" not in df_ticker:
+                return None
+            close_data = df_ticker["Close"]
+            if isinstance(close_data, pd.DataFrame):
+                close_data = close_data.iloc[:, 0]
+            series = close_data.dropna().sort_index()
+            if not series.index.is_unique:
+                series = series[~series.index.duplicated(keep="last")]
+            return series
+        except Exception:
+            return None
+
+    @staticmethod
+    def _fill_synthetic_benchmarks(prices_dict: Dict[str, pd.Series]) -> List[str]:
+        if "SPY" not in prices_dict:
+            return []
+        spy = prices_dict["SPY"]
+        spy_last = spy.iloc[-1]
+        synthetic_benchmarks: List[str] = []
+        for sym, base_val in _SYNTHETIC_BENCHMARK_DEFAULTS.items():
+            if sym not in prices_dict or len(prices_dict[sym]) < 5:
+                prices_dict[sym] = (spy / spy_last) * base_val
+                synthetic_benchmarks.append(sym)
+        return synthetic_benchmarks
 
     def fetch_market_and_ticker_data(
         self,
@@ -108,26 +216,16 @@ class MarketDataFetcher:
             raise ValueError(f"lookback_days must be a positive integer, got {lookback_days!r}")
 
         ticker = ticker.upper().strip()
-        range_str = "1y" if lookback_days <= 252 else ("2y" if lookback_days <= 504 else "5y")
+        range_str = _resolve_yahoo_range(lookback_days)
         prices_dict: Dict[str, pd.Series] = {}
         equity_source = "yahoo_v8"
 
-        # 1. Fetch Target Ticker Series
         target_series = self.fetch_series_from_api(ticker, range_str=range_str)
         if target_series is None or len(target_series) < 5:
-            # Attempt fallback via yfinance if installed
-            try:
-                import yfinance as yf
-                df_ticker = yf.download(ticker, period=range_str, progress=False, auto_adjust=True)
-                if not df_ticker.empty and "Close" in df_ticker:
-                    close_data = df_ticker["Close"]
-                    if isinstance(close_data, pd.DataFrame):
-                        close_data = close_data.iloc[:, 0]
-                    target_series = close_data.dropna().sort_index()
-                    target_series = target_series[~target_series.index.duplicated(keep="last")]
-                    equity_source = "yfinance"
-            except Exception:
-                pass
+            yf_series = self._fetch_series_from_yfinance(ticker, range_str)
+            if yf_series is not None:
+                target_series = yf_series
+                equity_source = "yfinance"
 
         if target_series is None or len(target_series) < 5:
             raise ValueError(f"Failed to fetch market data for ticker '{ticker}'. Please ensure the symbol is valid.")
@@ -135,33 +233,34 @@ class MarketDataFetcher:
         target_series = target_series.tail(lookback_days)
         prices_dict[ticker] = target_series
 
-        # 2. Fetch Macro Benchmark Symbols
-        for name, symbol in self.MACRO_SYMBOLS.items():
-            s = self.fetch_series_from_api(symbol, range_str=range_str)
-            if s is not None and len(s) > 5:
-                prices_dict[name] = s.tail(lookback_days)
+        # Fetch macro benchmark series concurrently, reusing target_series when symbols overlap.
+        to_fetch = {
+            name: symbol
+            for name, symbol in self.MACRO_SYMBOLS.items()
+            if symbol != ticker
+        }
+        fetched_macros: Dict[str, Optional[pd.Series]] = {}
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            futures = {
+                name: pool.submit(self.fetch_series_from_api, symbol, range_str)
+                for name, symbol in to_fetch.items()
+            }
+            for name, future in futures.items():
+                fetched_macros[name] = future.result()
 
-        # Derive SPX if needed
+        for name, symbol in self.MACRO_SYMBOLS.items():
+            if symbol == ticker:
+                prices_dict[name] = target_series
+                continue
+            series = fetched_macros.get(name)
+            if series is not None and len(series) > 5:
+                prices_dict[name] = series.tail(lookback_days)
+
         if "SPX" not in prices_dict and "SPY" in prices_dict:
             prices_dict["SPX"] = prices_dict["SPY"] * 10.0
 
-        # Ensure all benchmark series are available with synthetic fallback if network dropped
-        synthetic_benchmarks = []
-        if "SPY" in prices_dict:
-            spy = prices_dict["SPY"]
-            synthetic_defaults = {
-                "RSP": 165.0, "GLD": 220.0, "QQQ": 450.0, "IWM": 205.0,
-                "SPHB": 88.0, "SPLV": 66.0, "XLY": 185.0, "XLP": 78.0,
-                "VIX": 15.0, "SPX": 5000.0, "COPX": 74.0, "HYG": 77.0,
-                "LQD": 104.0, "TIP": 106.0, "IEF": 91.0, "XBI": 150.0,
-                "XLV": 179.0, "PKG": 253.0, "VIX9D": 17.5
-            }
-            for sym, base_val in synthetic_defaults.items():
-                if sym not in prices_dict or len(prices_dict[sym]) < 5:
-                    prices_dict[sym] = (spy / spy.iloc[-1]) * base_val
-                    synthetic_benchmarks.append(sym)
+        synthetic_benchmarks = self._fill_synthetic_benchmarks(prices_dict)
 
-        # Calculate technical metrics for target ticker
         ticker_info = self._calculate_ticker_metrics(ticker, target_series, prices_dict.get("SPY"))
         options_source = ticker_info.get("options_data", {}).get("source", "unknown")
         ticker_info["data_provenance"] = {
@@ -171,6 +270,18 @@ class MarketDataFetcher:
             "has_synthetic_data": bool(synthetic_benchmarks) or options_source != "live_yahoo",
         }
         return prices_dict, ticker_info
+
+    @staticmethod
+    def _calculate_beta(returns: pd.Series, spy_series: Optional[pd.Series]) -> float:
+        if spy_series is None or len(spy_series) <= 10:
+            return 1.0
+        spy_returns = spy_series.pct_change().dropna()
+        aligned = pd.DataFrame({"target": returns, "spy": spy_returns}).dropna()
+        if len(aligned) <= 10:
+            return 1.0
+        cov_mat = np.cov(aligned["target"], aligned["spy"], ddof=1)
+        var_spy = cov_mat[1, 1]
+        return float(cov_mat[0, 1] / var_spy) if var_spy > 0 else 1.0
 
     def _calculate_ticker_metrics(
         self,
@@ -185,49 +296,41 @@ class MarketDataFetcher:
         prev_price = float(target_series.iloc[-2]) if len(target_series) > 1 else current_price
         change_pct = ((current_price - prev_price) / prev_price) * 100.0
 
-        # 50-day and 200-day Moving Averages
-        ma50_series = target_series.rolling(min(50, len(target_series)), min_periods=min(5, len(target_series))).mean()
+        n_bars = len(target_series)
+        ma50_series = target_series.rolling(min(50, n_bars), min_periods=min(5, n_bars)).mean()
         ma50 = float(ma50_series.iloc[-1])
-        ma200_series = target_series.rolling(min(200, len(target_series)), min_periods=min(20, len(target_series))).mean()
-        ma200 = float(ma200_series.iloc[-1]) if len(target_series) >= 20 else ma50
+        ma200_series = target_series.rolling(min(200, n_bars), min_periods=min(20, n_bars)).mean()
+        ma200 = float(ma200_series.iloc[-1]) if n_bars >= 20 else ma50
 
         diff_ma50_pct = ((current_price - ma50) / ma50) * 100.0 if ma50 != 0 else 0.0
         diff_ma200_pct = ((current_price - ma200) / ma200) * 100.0 if ma200 != 0 else 0.0
 
-        # 14-day RSI
         rsi_14 = self._calculate_rsi(target_series, period=14)
 
-        # 30-day Annualized Historical Volatility
         returns = target_series.pct_change().dropna()
-        vol_30d = float(returns.tail(30).std() * np.sqrt(252) * 100.0) if len(returns) >= 5 else 30.0
+        vol_30d = float(returns.tail(30).std() * math.sqrt(252) * 100.0) if len(returns) >= 5 else 30.0
+        beta = self._calculate_beta(returns, spy_series)
 
-        # Beta against SPY
-        beta = 1.0
-        if spy_series is not None and len(spy_series) > 10:
-            spy_returns = spy_series.pct_change().dropna()
-            aligned = pd.DataFrame({"target": returns, "spy": spy_returns}).dropna()
-            if len(aligned) > 10:
-                cov = np.cov(aligned["target"], aligned["spy"], ddof=1)[0, 1]
-                var_spy = np.var(aligned["spy"], ddof=1)
-                if var_spy > 0:
-                    beta = float(cov / var_spy)
-
-        # Classify Archetype
         archetype_key = self._classify_archetype(ticker, beta, vol_30d)
         archetype_data = STOCK_ARCHETYPES.get(archetype_key, STOCK_ARCHETYPES["MEGA_CAP_TECH"])
 
-        # Historical series slice for interactive visualization
-        tail_len = min(60, len(target_series))
-        dates_tail = [d.strftime("%Y-%m-%d") if hasattr(d, "strftime") else str(d)[:10] for d in target_series.index[-tail_len:]]
+        tail_len = min(60, n_bars)
+        dates_tail = [
+            d.strftime("%Y-%m-%d") if hasattr(d, "strftime") else str(d)[:10]
+            for d in target_series.index[-tail_len:]
+        ]
         closes_tail = [round(float(c), 2) for c in target_series.iloc[-tail_len:]]
-        ma50_tail = [round(float(m), 2) if not pd.isna(m) else round(float(closes_tail[i]), 2) for i, m in enumerate(ma50_series.iloc[-tail_len:])]
-        ma200_tail = [round(float(m), 2) if not pd.isna(m) else round(float(closes_tail[i]), 2) for i, m in enumerate(ma200_series.iloc[-tail_len:])]
-        last_trade_date = dates_tail[-1] if dates_tail else datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        ma50_tail = [
+            round(float(m), 2) if not pd.isna(m) else close
+            for m, close in zip(ma50_series.iloc[-tail_len:], closes_tail)
+        ]
+        ma200_tail = [
+            round(float(m), 2) if not pd.isna(m) else close
+            for m, close in zip(ma200_series.iloc[-tail_len:], closes_tail)
+        ]
+        last_trade_date = dates_tail[-1]
 
-        # Fetch option chain for options analysis (Covered Calls & Cash-Secured Puts)
         options_data = self.fetch_option_chain(ticker, current_price, vol_30d)
-
-        # Practitioner microstructure metrics (Short Float, Days-to-cover, Dark Pool, MOC Imbalance)
         practitioner = self._fetch_practitioner_metrics(ticker)
 
         return {
@@ -253,10 +356,60 @@ class MarketDataFetcher:
                 "dates": dates_tail,
                 "prices": closes_tail,
                 "ma50": ma50_tail,
-                "ma200": ma200_tail
+                "ma200": ma200_tail,
             },
-            "options_data": options_data
+            "options_data": options_data,
         }
+
+    def _fetch_yahoo_crumb(self, session: requests.Session) -> Optional[str]:
+        session.headers.update(self.headers)
+        session.get("https://fc.yahoo.com", timeout=self.timeout)
+        crumb_resp = session.get("https://query2.finance.yahoo.com/v1/test/getcrumb", timeout=self.timeout)
+        if crumb_resp.status_code != 200:
+            return None
+        return crumb_resp.text.strip()
+
+    def _fetch_live_yahoo_option_chain(
+        self,
+        ticker: str,
+        spot_price: float,
+        historical_vol: float,
+    ) -> Optional[Dict[str, Any]]:
+        with requests.Session() as session:
+            crumb = self._fetch_yahoo_crumb(session)
+            if not crumb:
+                return None
+
+            encoded_ticker = urllib.parse.quote(ticker, safe="")
+            opt_url = f"https://query2.finance.yahoo.com/v7/finance/options/{encoded_ticker}"
+            opt_resp = session.get(opt_url, params={"crumb": crumb}, timeout=self.timeout)
+            if opt_resp.status_code != 200:
+                return None
+
+            results = opt_resp.json().get("optionChain", {}).get("result")
+            if not results:
+                return None
+
+            chosen = results[0]
+            target_exp_ts = self._select_target_expiration(chosen.get("expirationDates", []))
+            current_opts = chosen.get("options", [])
+            current_exp_ts = current_opts[0].get("expirationDate") if current_opts else None
+
+            if target_exp_ts is not None and target_exp_ts != current_exp_ts:
+                target_resp = session.get(
+                    opt_url,
+                    params={"date": int(target_exp_ts), "crumb": crumb},
+                    timeout=self.timeout,
+                )
+                if target_resp.status_code == 200:
+                    target_results = target_resp.json().get("optionChain", {}).get("result")
+                    if target_results:
+                        chosen = target_results[0]
+
+            processed = self._process_yahoo_option_chain(chosen, spot_price, historical_vol)
+            if processed and (processed.get("calls") or processed.get("puts")):
+                return processed
+            return None
 
     def fetch_option_chain(
         self,
@@ -269,43 +422,13 @@ class MarketDataFetcher:
         Falls back to a high-fidelity Black-Scholes synthetic model if network is unavailable.
         """
         ticker = ticker.upper().strip()
-
         try:
-            with requests.Session() as session:
-                session.headers.update(self.headers)
-                # 1. Establish Yahoo Finance cookie session and get crumb
-                session.get("https://fc.yahoo.com", timeout=self.timeout)
-                r_crumb = session.get("https://query2.finance.yahoo.com/v1/test/getcrumb", timeout=self.timeout)
-                if r_crumb.status_code == 200:
-                    crumb = r_crumb.text.strip()
-                    encoded_ticker = urllib.parse.quote(ticker, safe="")
-                    opt_url = f"https://query2.finance.yahoo.com/v7/finance/options/{encoded_ticker}"
-                    r_opt = session.get(opt_url, params={"crumb": crumb}, timeout=self.timeout)
-                    if r_opt.status_code == 200:
-                        data = r_opt.json()
-                        res = data.get("optionChain", {}).get("result", [])
-                        if res:
-                            chosen = res[0]
-                            target_exp_ts = self._select_target_expiration(chosen.get("expirationDates", []))
-                            current_opts = chosen.get("options", [])
-                            current_exp_ts = current_opts[0].get("expirationDate") if current_opts else None
-                            if target_exp_ts is not None and target_exp_ts != current_exp_ts:
-                                r_target = session.get(
-                                    opt_url,
-                                    params={"date": int(target_exp_ts), "crumb": crumb},
-                                    timeout=self.timeout,
-                                )
-                                if r_target.status_code == 200:
-                                    target_res = r_target.json().get("optionChain", {}).get("result", [])
-                                    if target_res:
-                                        chosen = target_res[0]
-                            processed = self._process_yahoo_option_chain(chosen, spot_price, historical_vol)
-                            if processed and (len(processed.get("calls", [])) > 0 or len(processed.get("puts", [])) > 0):
-                                return processed
+            live_chain = self._fetch_live_yahoo_option_chain(ticker, spot_price, historical_vol)
+            if live_chain is not None:
+                return live_chain
         except Exception:
             pass
 
-        # Fallback to high-fidelity Black-Scholes option chain
         return self._generate_synthetic_option_chain(ticker, spot_price, historical_vol)
 
     @staticmethod
@@ -326,6 +449,62 @@ class MarketDataFetcher:
             return int(exp_timestamps[0])
         return min(pool, key=lambda item: abs(item[1] - target_dte))[0]
 
+    def _parse_yahoo_contracts(
+        self,
+        raw_contracts: List[Dict[str, Any]],
+        option_type: str,
+        spot_price: float,
+        dte: int,
+        historical_vol: float,
+        iv_samples: List[float],
+    ) -> List[Dict[str, Any]]:
+        is_call = option_type == "CALL"
+        fallback_iv = historical_vol / 100.0
+        parsed: List[Dict[str, Any]] = []
+
+        for raw in raw_contracts:
+            strike = float(raw.get("strike", 0.0))
+            bid = float(raw.get("bid", 0.0))
+            ask = float(raw.get("ask", 0.0))
+            last = float(raw.get("lastPrice", 0.0))
+            mid = round((bid + ask) / 2.0, 2) if (bid > 0 and ask > 0) else last
+            iv = float(raw.get("impliedVolatility", 0.0))
+            vol = int(raw.get("volume", 0) or 0)
+            oi = int(raw.get("openInterest", 0) or 0)
+            default_itm = strike < spot_price if is_call else strike > spot_price
+            itm = bool(raw.get("inTheMoney", default_itm))
+
+            if 0.05 < iv < 2.5:
+                iv_samples.append(iv)
+                eff_iv = iv
+            else:
+                eff_iv = fallback_iv
+
+            delta_call, delta_put, theta_call, theta_put, gamma = self._calculate_greeks(
+                spot_price, strike, dte, eff_iv
+            )
+            vol_oi = round(vol / oi, 2) if oi > 0 else float(vol)
+
+            parsed.append(
+                _build_option_contract(
+                    strike=strike,
+                    bid=bid,
+                    ask=ask,
+                    mid=mid,
+                    last_price=last,
+                    volume=vol,
+                    open_interest=oi,
+                    implied_volatility_pct=round(eff_iv * 100.0, 1),
+                    in_the_money=itm,
+                    delta=delta_call if is_call else delta_put,
+                    theta=theta_call if is_call else theta_put,
+                    gamma=gamma,
+                    vol_oi_ratio=vol_oi,
+                    contract_symbol=raw.get("contractSymbol", ""),
+                )
+            )
+        return parsed
+
     def _process_yahoo_option_chain(
         self,
         result: Dict[str, Any],
@@ -336,108 +515,30 @@ class MarketDataFetcher:
         Parses live Yahoo Finance option chain JSON and computes Greeks & flow metrics.
         """
         exp_timestamps = result.get("expirationDates", [])
-        if not exp_timestamps:
+        options_list = result.get("options", [])
+        if not exp_timestamps or not options_list:
             return {}
 
         exp_dates = [datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d") for ts in exp_timestamps]
-        options_list = result.get("options", [])
-        if not options_list:
-            return {}
-
         first_opt = options_list[0]
         exp_ts = first_opt.get("expirationDate", exp_timestamps[0])
-        selected_exp_date = datetime.fromtimestamp(exp_ts, tz=timezone.utc).strftime("%Y-%m-%d")
-        
-        # Calculate DTE
         exp_dt = datetime.fromtimestamp(exp_ts, tz=timezone.utc)
-        now_dt = datetime.now(timezone.utc)
-        dte = max(1, (exp_dt - now_dt).days)
+        selected_exp_date = exp_dt.strftime("%Y-%m-%d")
+        dte = max(1, (exp_dt - datetime.now(timezone.utc)).days)
 
-        raw_calls = first_opt.get("calls", [])
-        raw_puts = first_opt.get("puts", [])
+        iv_samples: List[float] = []
+        calls_clean = self._parse_yahoo_contracts(
+            first_opt.get("calls", []), "CALL", spot_price, dte, historical_vol, iv_samples
+        )
+        puts_clean = self._parse_yahoo_contracts(
+            first_opt.get("puts", []), "PUT", spot_price, dte, historical_vol, iv_samples
+        )
 
-        # Filter and compute Greeks for calls & puts
-        calls_clean = []
-        puts_clean = []
-        iv_samples = []
-
-        for c in raw_calls:
-            strike = float(c.get("strike", 0.0))
-            bid = float(c.get("bid", 0.0))
-            ask = float(c.get("ask", 0.0))
-            last = float(c.get("lastPrice", 0.0))
-            mid = round((bid + ask) / 2.0, 2) if (bid > 0 and ask > 0) else last
-            iv = float(c.get("impliedVolatility", 0.0))
-            vol = int(c.get("volume", 0) or 0)
-            oi = int(c.get("openInterest", 0) or 0)
-            itm = bool(c.get("inTheMoney", strike < spot_price))
-            
-            if iv > 0.05 and iv < 2.5:
-                iv_samples.append(iv)
-            eff_iv = iv if (iv > 0.05 and iv < 2.5) else (historical_vol / 100.0)
-
-            delta, _, theta, _, gamma = self._calculate_greeks(spot_price, strike, dte, eff_iv)
-            vol_oi = round(vol / oi, 2) if oi > 0 else (round(vol / 1.0, 2) if vol > 0 else 0.0)
-
-            calls_clean.append({
-                "strike": strike,
-                "bid": bid,
-                "ask": ask,
-                "mid": mid,
-                "lastPrice": last,
-                "volume": vol,
-                "openInterest": oi,
-                "impliedVolatility": round(eff_iv * 100.0, 1),
-                "inTheMoney": itm,
-                "delta": delta,
-                "theta": theta,
-                "gamma": gamma,
-                "vol_oi_ratio": vol_oi,
-                "contractSymbol": c.get("contractSymbol", "")
-            })
-
-        for p in raw_puts:
-            strike = float(p.get("strike", 0.0))
-            bid = float(p.get("bid", 0.0))
-            ask = float(p.get("ask", 0.0))
-            last = float(p.get("lastPrice", 0.0))
-            mid = round((bid + ask) / 2.0, 2) if (bid > 0 and ask > 0) else last
-            iv = float(p.get("impliedVolatility", 0.0))
-            vol = int(p.get("volume", 0) or 0)
-            oi = int(p.get("openInterest", 0) or 0)
-            itm = bool(p.get("inTheMoney", strike > spot_price))
-            
-            if iv > 0.05 and iv < 2.5:
-                iv_samples.append(iv)
-            eff_iv = iv if (iv > 0.05 and iv < 2.5) else (historical_vol / 100.0)
-
-            _, delta_put, _, theta_put, gamma = self._calculate_greeks(spot_price, strike, dte, eff_iv)
-            vol_oi = round(vol / oi, 2) if oi > 0 else (round(vol / 1.0, 2) if vol > 0 else 0.0)
-
-            puts_clean.append({
-                "strike": strike,
-                "bid": bid,
-                "ask": ask,
-                "mid": mid,
-                "lastPrice": last,
-                "volume": vol,
-                "openInterest": oi,
-                "impliedVolatility": round(eff_iv * 100.0, 1),
-                "inTheMoney": itm,
-                "delta": delta_put,
-                "theta": theta_put,
-                "gamma": gamma,
-                "vol_oi_ratio": vol_oi,
-                "contractSymbol": p.get("contractSymbol", "")
-            })
-
-        # ATM IV estimate
         atm_iv = float(np.median(iv_samples) * 100.0) if iv_samples else historical_vol
         iv_rv_spread = round(atm_iv - historical_vol, 1)
 
         microstructure = self._calculate_microstructure_metrics(calls_clean, puts_clean, spot_price)
-
-        chain_res = {
+        chain_result = {
             "source": "live_yahoo",
             "expiration_dates": exp_dates[:8],
             "selected_expiration": selected_exp_date,
@@ -446,10 +547,10 @@ class MarketDataFetcher:
             "historical_volatility_30d": round(historical_vol, 1),
             "iv_rv_spread": iv_rv_spread,
             "calls": sorted(calls_clean, key=lambda x: x["strike"]),
-            "puts": sorted(puts_clean, key=lambda x: x["strike"])
+            "puts": sorted(puts_clean, key=lambda x: x["strike"]),
         }
-        chain_res.update(microstructure)
-        return chain_res
+        chain_result.update(microstructure)
+        return chain_result
 
     def _generate_synthetic_option_chain(
         self,
@@ -462,102 +563,89 @@ class MarketDataFetcher:
         """
         dte = 32
         now_utc = datetime.now(timezone.utc)
-        exp_date = (now_utc + pd.Timedelta(days=dte)).strftime("%Y-%m-%d")
+        exp_date = (now_utc + timedelta(days=dte)).strftime("%Y-%m-%d")
         exp_dates = [
-            (now_utc + pd.Timedelta(days=d)).strftime("%Y-%m-%d")
-            for d in [11, 18, 32, 46, 60, 95]
+            (now_utc + timedelta(days=d)).strftime("%Y-%m-%d")
+            for d in (11, 18, 32, 46, 60, 95)
         ]
-        
+        exp_yymmdd = exp_date.replace("-", "")[2:]
+
         iv_dec = max(0.12, historical_vol / 100.0)
         atm_iv = round(historical_vol * 1.02, 1)
 
-        # Generate strikes centered around spot
-        step = 5.0 if spot > 150 else (2.5 if spot > 50 else 1.0)
+        if spot > 150:
+            step = 5.0
+        elif spot > 50:
+            step = 2.5
+        else:
+            step = 1.0
         base_strike = round(spot / step) * step
         strikes = [round(base_strike + i * step, 2) for i in range(-12, 13)]
 
-        calls = []
-        puts = []
+        t = dte / 365.0
+        calls: List[Dict[str, Any]] = []
+        puts: List[Dict[str, Any]] = []
 
         for k in strikes:
             # Skew: OTM puts slightly higher IV, OTM calls lower IV
             skew_factor = 1.0 + (spot - k) / spot * 0.15
             iv_k = max(0.10, iv_dec * skew_factor)
 
-            # Black-Scholes option price
-            t = dte / 365.0
-            r = 0.045
-            d1 = (np.log(spot / k) + (r + 0.5 * iv_k**2) * t) / (iv_k * np.sqrt(t))
-            d2 = d1 - iv_k * np.sqrt(t)
+            call_price, put_price, delta_call, delta_put, theta_call, theta_put, gamma = (
+                _black_scholes_prices_and_greeks(spot, k, t, iv_k)
+            )
 
-            nd1 = 0.5 * (1.0 + float(pd.Series([d1]).apply(lambda x: math.erf(x / math.sqrt(2.0))).iloc[0]))
-            nd2 = 0.5 * (1.0 + float(pd.Series([d2]).apply(lambda x: math.erf(x / math.sqrt(2.0))).iloc[0]))
-            n_minus_d1 = 1.0 - nd1
-            n_minus_d2 = 1.0 - nd2
-
-            call_price = max(0.05, spot * nd1 - k * np.exp(-r * t) * nd2)
-            put_price = max(0.05, k * np.exp(-r * t) * n_minus_d2 - spot * n_minus_d1)
-
-            # Greeks
-            delta_call, delta_put, theta_call, theta_put, gamma = self._calculate_greeks(spot, k, dte, iv_k)
-
-            # Simulated volume and OI
             distance = abs(spot - k) / spot
-            base_vol = max(10, int(3500 * np.exp(-distance * 8)))
-            base_oi = max(50, int(7500 * np.exp(-distance * 5)))
-
-            # Inject a couple of realistic institutional unusual flow spikes
-            vol_oi_call = round(base_vol / base_oi, 2)
-            vol_oi_put = round(base_vol / base_oi, 2)
-            if k == round(spot * 1.05, 2):
-                base_vol = int(base_oi * 2.3)
-                vol_oi_call = 2.3
-            elif k == round(spot * 0.92, 2):
-                base_vol = int(base_oi * 1.85)
-                vol_oi_put = 1.85
+            base_vol = max(10, int(3500 * math.exp(-distance * 8)))
+            base_oi = max(50, int(7500 * math.exp(-distance * 5)))
+            vol_oi = round(base_vol / base_oi, 2)
 
             bid_call = max(0.01, round(call_price * 0.97, 2))
             ask_call = max(0.05, round(call_price * 1.03, 2))
             bid_put = max(0.01, round(put_price * 0.97, 2))
             ask_put = max(0.05, round(put_price * 1.03, 2))
+            iv_pct = round(iv_k * 100.0, 1)
+            strike_code = f"{int(k * 1000):08d}"
 
-            calls.append({
-                "strike": k,
-                "bid": bid_call,
-                "ask": ask_call,
-                "mid": round((bid_call + ask_call) / 2.0, 2),
-                "lastPrice": round(call_price, 2),
-                "volume": base_vol,
-                "openInterest": base_oi,
-                "impliedVolatility": round(iv_k * 100.0, 1),
-                "inTheMoney": k < spot,
-                "delta": delta_call,
-                "theta": theta_call,
-                "gamma": gamma,
-                "vol_oi_ratio": vol_oi_call,
-                "contractSymbol": f"{ticker}{exp_date.replace('-', '')[2:]}C{int(k*1000):08d}"
-            })
-
-            puts.append({
-                "strike": k,
-                "bid": bid_put,
-                "ask": ask_put,
-                "mid": round((bid_put + ask_put) / 2.0, 2),
-                "lastPrice": round(put_price, 2),
-                "volume": base_vol,
-                "openInterest": base_oi,
-                "impliedVolatility": round(iv_k * 100.0, 1),
-                "inTheMoney": k > spot,
-                "delta": delta_put,
-                "theta": theta_put,
-                "gamma": gamma,
-                "vol_oi_ratio": vol_oi_put,
-                "contractSymbol": f"{ticker}{exp_date.replace('-', '')[2:]}P{int(k*1000):08d}"
-            })
+            calls.append(
+                _build_option_contract(
+                    strike=k,
+                    bid=bid_call,
+                    ask=ask_call,
+                    mid=round((bid_call + ask_call) / 2.0, 2),
+                    last_price=round(call_price, 2),
+                    volume=base_vol,
+                    open_interest=base_oi,
+                    implied_volatility_pct=iv_pct,
+                    in_the_money=k < spot,
+                    delta=delta_call,
+                    theta=theta_call,
+                    gamma=gamma,
+                    vol_oi_ratio=vol_oi,
+                    contract_symbol=f"{ticker}{exp_yymmdd}C{strike_code}",
+                )
+            )
+            puts.append(
+                _build_option_contract(
+                    strike=k,
+                    bid=bid_put,
+                    ask=ask_put,
+                    mid=round((bid_put + ask_put) / 2.0, 2),
+                    last_price=round(put_price, 2),
+                    volume=base_vol,
+                    open_interest=base_oi,
+                    implied_volatility_pct=iv_pct,
+                    in_the_money=k > spot,
+                    delta=delta_put,
+                    theta=theta_put,
+                    gamma=gamma,
+                    vol_oi_ratio=vol_oi,
+                    contract_symbol=f"{ticker}{exp_yymmdd}P{strike_code}",
+                )
+            )
 
         microstructure = self._calculate_microstructure_metrics(calls, puts, spot)
-
-        chain_res = {
+        chain_result = {
             "source": "synthetic_model",
             "expiration_dates": exp_dates,
             "selected_expiration": exp_date,
@@ -566,10 +654,10 @@ class MarketDataFetcher:
             "historical_volatility_30d": round(historical_vol, 1),
             "iv_rv_spread": round(atm_iv - historical_vol, 1),
             "calls": calls,
-            "puts": puts
+            "puts": puts,
         }
-        chain_res.update(microstructure)
-        return chain_res
+        chain_result.update(microstructure)
+        return chain_result
 
     def _calculate_greeks(
         self,
@@ -587,23 +675,10 @@ class MarketDataFetcher:
 
         t = max(1, dte_days) / 365.0
         sigma = max(0.05, iv)
-
-        d1 = (math.log(spot / strike) + (r + 0.5 * sigma * sigma) * t) / (sigma * math.sqrt(t))
-        d2 = d1 - sigma * math.sqrt(t)
-
-        nd1 = 0.5 * (1.0 + math.erf(d1 / math.sqrt(2.0)))
-        nd2 = 0.5 * (1.0 + math.erf(d2 / math.sqrt(2.0)))
-        norm_pdf_d1 = math.exp(-0.5 * d1 * d1) / math.sqrt(2.0 * math.pi)
-
-        delta_call = round(float(nd1), 2)
-        delta_put = round(float(nd1 - 1.0), 2)
-
-        theta_call = (-spot * norm_pdf_d1 * sigma / (2.0 * math.sqrt(t)) - r * strike * math.exp(-r * t) * nd2) / 365.0
-        theta_put = (-spot * norm_pdf_d1 * sigma / (2.0 * math.sqrt(t)) + r * strike * math.exp(-r * t) * (1.0 - nd2)) / 365.0
-
-        gamma = norm_pdf_d1 / (spot * sigma * math.sqrt(t)) if (spot * sigma * math.sqrt(t)) > 0 else 0.0
-
-        return delta_call, delta_put, round(float(theta_call), 3), round(float(theta_put), 3), round(float(gamma), 5)
+        _, _, delta_call, delta_put, theta_call, theta_put, gamma = _black_scholes_prices_and_greeks(
+            spot, strike, t, sigma, r
+        )
+        return delta_call, delta_put, theta_call, theta_put, gamma
 
     def _calculate_rsi(self, series: pd.Series, period: int = 14) -> float:
         """
@@ -612,19 +687,16 @@ class MarketDataFetcher:
         delta = series.diff().dropna()
         if len(delta) < period:
             return 50.0
-        
-        gain = delta.clip(lower=0)
-        loss = -1 * delta.clip(upper=0)
-        
-        avg_gain = gain.rolling(window=period, min_periods=period).mean().iloc[-1]
-        avg_loss = loss.rolling(window=period, min_periods=period).mean().iloc[-1]
-        
+
+        recent = delta.iloc[-period:]
+        avg_gain = recent.clip(lower=0).mean()
+        avg_loss = (-recent.clip(upper=0)).mean()
+
         if pd.isna(avg_gain) or pd.isna(avg_loss) or (avg_gain + avg_loss) == 0:
             return 50.0
-        
+
         rs = avg_gain / (avg_loss if avg_loss != 0 else 1e-6)
-        rsi = 100.0 - (100.0 / (1.0 + rs))
-        return float(rsi)
+        return float(100.0 - (100.0 / (1.0 + rs)))
 
     def _classify_archetype(self, ticker: str, beta: float, vol_30d: float) -> str:
         """
@@ -633,19 +705,43 @@ class MarketDataFetcher:
         if ticker in TICKER_ARCHETYPE_LOOKUP:
             return TICKER_ARCHETYPE_LOOKUP[ticker]
 
-        # Dynamic heuristics based on realized beta and volatility
         if beta > 1.45 or vol_30d > 45.0:
             return "HIGH_BETA_GROWTH"
-        elif beta < 0.80 and vol_30d < 22.0:
+        if beta < 0.80 and vol_30d < 22.0:
             return "DEFENSIVE_VALUE"
-        elif beta > 1.15:
+        if beta > 1.15:
             return "MEGA_CAP_TECH"
-        else:
-            return "CYCLICAL_INDUSTRIAL"
+        return "CYCLICAL_INDUSTRIAL"
+
+    def _fetch_short_interest_stats(self, ticker: str) -> Tuple[Optional[float], Optional[float]]:
+        with requests.Session() as session:
+            crumb = self._fetch_yahoo_crumb(session)
+            if not crumb:
+                return None, None
+
+            encoded_ticker = urllib.parse.quote(ticker, safe="")
+            resp = session.get(
+                f"https://query2.finance.yahoo.com/v10/finance/quoteSummary/{encoded_ticker}",
+                params={"crumb": crumb, "modules": "defaultKeyStatistics"},
+                timeout=self.timeout,
+            )
+            if resp.status_code != 200:
+                return None, None
+
+            results = resp.json().get("quoteSummary", {}).get("result")
+            if not results:
+                return None, None
+
+            stats = results[0].get("defaultKeyStatistics", {})
+            raw_float = stats.get("shortPercentOfFloat", {}).get("raw")
+            raw_ratio = stats.get("shortRatio", {}).get("raw")
+            short_float = round(float(raw_float) * 100.0, 2) if raw_float is not None else None
+            days_to_cover = round(float(raw_ratio), 2) if raw_ratio is not None else None
+            return short_float, days_to_cover
 
     def _fetch_practitioner_metrics(self, ticker: str) -> Dict[str, Any]:
         """
-        Fetches or models practitioner signals:
+        Fetches practitioner signals:
         - Short Interest (% of float)
         - Days to Cover (Short Ratio)
         - Dark Pool Volume Ratio (%)
@@ -654,27 +750,7 @@ class MarketDataFetcher:
         short_float = None
         days_to_cover = None
         try:
-            with requests.Session() as session:
-                session.headers.update(self.headers)
-                session.get("https://fc.yahoo.com", timeout=self.timeout)
-                rc = session.get("https://query2.finance.yahoo.com/v1/test/getcrumb", timeout=self.timeout)
-                if rc.status_code == 200:
-                    crumb = rc.text.strip()
-                    encoded_ticker = urllib.parse.quote(ticker, safe="")
-                    r = session.get(
-                        f"https://query2.finance.yahoo.com/v10/finance/quoteSummary/{encoded_ticker}",
-                        params={"crumb": crumb, "modules": "defaultKeyStatistics"},
-                        timeout=self.timeout,
-                    )
-                    if r.status_code == 200:
-                        d = r.json()
-                        stats = d.get("quoteSummary", {}).get("result", [{}])[0].get("defaultKeyStatistics", {})
-                        raw_float = stats.get("shortPercentOfFloat", {}).get("raw")
-                        if raw_float is not None:
-                            short_float = round(float(raw_float) * 100.0, 2)
-                        raw_ratio = stats.get("shortRatio", {}).get("raw")
-                        if raw_ratio is not None:
-                            days_to_cover = round(float(raw_ratio), 2)
+            short_float, days_to_cover = self._fetch_short_interest_stats(ticker)
         except Exception:
             pass
 
@@ -685,6 +761,104 @@ class MarketDataFetcher:
             "dark_pool_ratio_pct": None,
             "moc_imbalance": "Unavailable (No Live Feed)",
         }
+
+    @staticmethod
+    def _compute_gex_metrics(calls: list, puts: list, spot_price: float) -> Dict[str, Any]:
+        strikes = sorted({c["strike"] for c in calls} | {p["strike"] for p in puts})
+        calls_by_strike = {c["strike"]: c for c in calls}
+        puts_by_strike = {p["strike"]: p for p in puts}
+
+        spot_sq = spot_price ** 2
+        cum_gex = 0.0
+        prev_cum = 0.0
+        prev_strike = strikes[0]
+        flip_strike = None
+        total_call_gex = 0.0
+        total_put_gex = 0.0
+
+        for k in strikes:
+            c = calls_by_strike.get(k, {})
+            p = puts_by_strike.get(k, {})
+            c_gex = c.get("openInterest", 0) * c.get("gamma", 0.0) * spot_sq
+            p_gex = -p.get("openInterest", 0) * p.get("gamma", 0.0) * spot_sq
+
+            total_call_gex += c_gex
+            total_put_gex += p_gex
+            cum_gex += c_gex + p_gex
+
+            if prev_cum < 0 and cum_gex >= 0:
+                flip_strike = prev_strike + (-prev_cum / (cum_gex - prev_cum)) * (k - prev_strike)
+            prev_cum = cum_gex
+            prev_strike = k
+
+        net_gex = total_call_gex + total_put_gex
+        if flip_strike is None:
+            flip_strike = strikes[0] if cum_gex >= 0 else strikes[-1]
+
+        # Clamp within +/-30% of spot so sparse deep-OTM wing strikes cannot distort the gamma floor.
+        flip_strike = max(spot_price * 0.70, min(spot_price * 1.30, flip_strike))
+
+        gex_regime = (
+            "POSITIVE GAMMA (Dealers dampening volatility / market stabilizer)"
+            if spot_price >= flip_strike
+            else "NEGATIVE GAMMA (Dealers accelerating volatility / downside accelerator)"
+        )
+        gex_formatted = f"+${net_gex / 1e6:.1f}M" if net_gex >= 0 else f"-${abs(net_gex) / 1e6:.1f}M"
+        return {
+            "net_gex_dollars": round(net_gex, 0),
+            "net_gex_formatted": gex_formatted,
+            "gamma_flip_strike": round(flip_strike, 2),
+            "gamma_regime": gex_regime,
+        }
+
+    @staticmethod
+    def _compute_skew_25d(calls: list, puts: list) -> Tuple[float, str]:
+        best_put = min(puts, key=lambda x: abs(x.get("delta", -0.5) - (-0.25))) if puts else None
+        best_call = min(calls, key=lambda x: abs(x.get("delta", 0.5) - 0.25)) if calls else None
+        skew_25d = (
+            round(best_put.get("impliedVolatility", 30.0) - best_call.get("impliedVolatility", 28.0), 1)
+            if best_put and best_call
+            else 2.1
+        )
+        if skew_25d > 4.5:
+            return skew_25d, "High Downside Fear (Heavy Put Hedging Demand)"
+        if skew_25d < -1.0:
+            return skew_25d, "Speculative Call Skew (FOMO Upside Premium)"
+        return skew_25d, "Orderly Volatility Smile (Balanced Hedging)"
+
+    @staticmethod
+    def _compute_lottery_call_metrics(calls: list) -> Tuple[float, str]:
+        total_call_vol = sum(c.get("volume", 0) for c in calls)
+        lottery_vol = sum(c.get("volume", 0) for c in calls if 0.01 <= c.get("delta", 0.5) <= 0.15)
+        lottery_ratio = round((lottery_vol / total_call_vol * 100.0), 1) if total_call_vol > 0 else 8.5
+        if lottery_ratio > 25.0:
+            return lottery_ratio, "Euphoric Retail Speculation (Extreme Lottery Activity)"
+        if lottery_ratio > 15.0:
+            return lottery_ratio, "Elevated Speculative Lottery Calls"
+        return lottery_ratio, "Disciplined Institutional Flow Distribution"
+
+    @staticmethod
+    def _detect_whale_flows(calls: list, puts: list) -> List[Dict[str, Any]]:
+        unusual_trades: List[Dict[str, Any]] = []
+        contracts = itertools.chain(
+            (("CALL", c) for c in calls),
+            (("PUT", p) for p in puts),
+        )
+        for opt_type, contract in contracts:
+            vol = contract.get("volume", 0)
+            vol_oi = contract.get("vol_oi_ratio", 0.0)
+            if vol >= 300 and vol_oi >= 1.4:
+                unusual_trades.append({
+                    "type": opt_type,
+                    "strike": contract.get("strike"),
+                    "volume": vol,
+                    "open_interest": contract.get("openInterest", 1),
+                    "vol_oi_ratio": vol_oi,
+                    "iv": contract.get("impliedVolatility"),
+                    "signal": "BULLISH SWEEP" if opt_type == "CALL" else "BEARISH HEDGE",
+                })
+        unusual_trades.sort(key=lambda x: x["volume"] * x["vol_oi_ratio"], reverse=True)
+        return unusual_trades[:4]
 
     def _calculate_microstructure_metrics(
         self,
@@ -710,119 +884,19 @@ class MarketDataFetcher:
                 "skew_signal": "Balanced Skew",
                 "lottery_call_ratio": 10.0,
                 "lottery_call_signal": "Normal Flow",
-                "unusual_whale_flows": []
+                "unusual_whale_flows": [],
             }
 
-        strikes = sorted(list(set([c["strike"] for c in calls] + [p["strike"] for p in puts])))
-        cum_gex = 0.0
-        prev_cum = 0.0
-        prev_strike = strikes[0]
-        flip_strike = None
-
-        total_call_gex = 0.0
-        total_put_gex = 0.0
-
-        calls_by_strike = {c["strike"]: c for c in calls}
-        puts_by_strike = {p["strike"]: p for p in puts}
-
-        for k in strikes:
-            c = calls_by_strike.get(k, {})
-            p = puts_by_strike.get(k, {})
-            c_oi = c.get("openInterest", 0)
-            c_gamma = c.get("gamma", 0.0)
-            p_oi = p.get("openInterest", 0)
-            p_gamma = p.get("gamma", 0.0)
-
-            c_gex = c_oi * c_gamma * (spot_price ** 2) * 100 * 0.01
-            p_gex = -p_oi * p_gamma * (spot_price ** 2) * 100 * 0.01
-
-            total_call_gex += c_gex
-            total_put_gex += p_gex
-
-            net_k = c_gex + p_gex
-            cum_gex += net_k
-
-            if prev_cum < 0 and cum_gex >= 0:
-                denom = cum_gex - prev_cum
-                if denom != 0:
-                    flip_strike = prev_strike + (0 - prev_cum) / denom * (k - prev_strike)
-                else:
-                    flip_strike = k
-            prev_cum = cum_gex
-            prev_strike = k
-
-        net_gex = total_call_gex + total_put_gex
-        if flip_strike is None:
-            flip_strike = strikes[0] if cum_gex >= 0 else strikes[-1]
-
-        # Bound flip strike reasonably
-        flip_strike = max(spot_price * 0.70, min(spot_price * 1.30, flip_strike))
-
-        gex_regime = (
-            "POSITIVE GAMMA (Dealers dampening volatility / market stabilizer)"
-            if spot_price >= flip_strike
-            else "NEGATIVE GAMMA (Dealers accelerating volatility / downside accelerator)"
-        )
-        
-        gex_formatted = f"+${net_gex / 1e6:.1f}M" if net_gex >= 0 else f"-${abs(net_gex) / 1e6:.1f}M"
-
-        # 25-Delta Skew
-        best_put = min(puts, key=lambda x: abs(x.get("delta", -0.5) - (-0.25))) if puts else None
-        best_call = min(calls, key=lambda x: abs(x.get("delta", 0.5) - 0.25)) if calls else None
-
-        if best_put and best_call:
-            skew_25d = round(best_put.get("impliedVolatility", 30.0) - best_call.get("impliedVolatility", 28.0), 1)
-        else:
-            skew_25d = 2.1
-
-        if skew_25d > 4.5:
-            skew_signal = "High Downside Fear (Heavy Put Hedging Demand)"
-        elif skew_25d < -1.0:
-            skew_signal = "Speculative Call Skew (FOMO Upside Premium)"
-        else:
-            skew_signal = "Orderly Volatility Smile (Balanced Hedging)"
-
-        # Retail Lottery 5-Delta Call Ratio
-        lottery_calls = [c for c in calls if 0.01 <= c.get("delta", 0.5) <= 0.15]
-        total_call_vol = sum(c.get("volume", 0) for c in calls)
-        lottery_vol = sum(c.get("volume", 0) for c in lottery_calls)
-
-        lottery_ratio = round((lottery_vol / total_call_vol * 100.0), 1) if total_call_vol > 0 else 8.5
-        if lottery_ratio > 25.0:
-            lottery_signal = "Euphoric Retail Speculation (Extreme Lottery Activity)"
-        elif lottery_ratio > 15.0:
-            lottery_signal = "Elevated Speculative Lottery Calls"
-        else:
-            lottery_signal = "Disciplined Institutional Flow Distribution"
-
-        # Unusual Whale / Sweep Activity
-        unusual_trades = []
-        for opt_type, contract in ([("CALL", c) for c in calls] + [("PUT", p) for p in puts]):
-            vol = contract.get("volume", 0)
-            oi = contract.get("openInterest", 1)
-            vol_oi = contract.get("vol_oi_ratio", 0.0)
-            if vol >= 300 and vol_oi >= 1.4:
-                is_call = (opt_type == "CALL")
-                unusual_trades.append({
-                    "type": "CALL" if is_call else "PUT",
-                    "strike": contract.get("strike"),
-                    "volume": vol,
-                    "open_interest": oi,
-                    "vol_oi_ratio": vol_oi,
-                    "iv": contract.get("impliedVolatility"),
-                    "signal": "BULLISH SWEEP" if is_call else "BEARISH HEDGE"
-                })
-        
-        unusual_trades.sort(key=lambda x: x["volume"] * x["vol_oi_ratio"], reverse=True)
+        gex_metrics = self._compute_gex_metrics(calls, puts, spot_price)
+        skew_25d, skew_signal = self._compute_skew_25d(calls, puts)
+        lottery_ratio, lottery_signal = self._compute_lottery_call_metrics(calls)
+        whale_flows = self._detect_whale_flows(calls, puts)
 
         return {
-            "net_gex_dollars": round(net_gex, 0),
-            "net_gex_formatted": gex_formatted,
-            "gamma_flip_strike": round(flip_strike, 2),
-            "gamma_regime": gex_regime,
+            **gex_metrics,
             "skew_25d": skew_25d,
             "skew_signal": skew_signal,
             "lottery_call_ratio": lottery_ratio,
             "lottery_call_signal": lottery_signal,
-            "unusual_whale_flows": unusual_trades[:4]
+            "unusual_whale_flows": whale_flows,
         }
