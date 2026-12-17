@@ -503,7 +503,7 @@ class AlignmentDecisionEngine:
             net_cost = round(strike - mid, 2)
             discount_pct = round(((spot - net_cost) / spot) * 100.0, 1)
             # Annualized Return on Collateral (ROC) = (Premium / Strike) * (365 / DTE) * 100
-            annualized_roc = round((mid / strike) * annualizer * 100.0, 1)
+            annualized_roc = round((mid / strike) * annualizer * 100.0, 1) if strike > 0 else 0.0
 
             matrix[tier_key] = {
                 "tier_name": f"{int(target_delta * 100)}Δ Tier",

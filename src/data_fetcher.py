@@ -573,14 +573,21 @@ class MarketDataFetcher:
         iv_dec = max(0.12, historical_vol / 100.0)
         atm_iv = round(historical_vol * 1.02, 1)
 
+        spot = max(0.05, float(spot))
         if spot > 150:
             step = 5.0
         elif spot > 50:
             step = 2.5
-        else:
+        elif spot > 10:
             step = 1.0
+        elif spot > 2:
+            step = 0.5
+        else:
+            step = max(0.05, round(spot * 0.05, 2))
         base_strike = round(spot / step) * step
-        strikes = [round(base_strike + i * step, 2) for i in range(-12, 13)]
+        strikes = [s for s in (round(base_strike + i * step, 2) for i in range(-12, 13)) if s > 0]
+        if not strikes:
+            strikes = [round(spot, 2)]
 
         t = dte / 365.0
         calls: List[Dict[str, Any]] = []

@@ -1,11 +1,15 @@
 """Regression tests covering code review findings across data fetching, math, security, packaging, and CLI."""
 
 import json
+import math
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import tomllib
 from datetime import datetime, timezone
+from html.parser import HTMLParser
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -328,3 +332,133 @@ def test_tip_ief_weights_align_with_docs():
     assert STOCK_ARCHETYPES["MEGA_CAP_TECH"]["indicator_weights"]["TIP_IEF"] > 0
     assert STOCK_ARCHETYPES["HIGH_BETA_GROWTH"]["indicator_weights"]["TIP_IEF"] > 0
     assert STOCK_ARCHETYPES["DEFENSIVE_VALUE"]["indicator_weights"]["TIP_IEF"] < 0
+
+
+def _extract_inline_scripts(html_text: str) -> list[str]:
+    class _Parser(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.in_script = False
+            self.skip = False
+            self.scripts: list[str] = []
+            self.buf: list[str] = []
+
+        def handle_starttag(self, tag, attrs):
+            if tag.lower() == "script":
+                ad = {k.lower(): (v or "") for k, v in attrs}
+                self.in_script = True
+                self.skip = ("src" in ad) or ad.get("type", "").lower() in ("application/json", "text/plain")
+                self.buf = []
+
+        def handle_endtag(self, tag):
+            if tag.lower() == "script" and self.in_script:
+                if not self.skip:
+                    self.scripts.append("".join(self.buf))
+                self.in_script = False
+                self.skip = False
+                self.buf = []
+
+        def handle_data(self, data):
+            if self.in_script and not self.skip:
+                self.buf.append(data)
+
+    p = _Parser()
+    p.feed(html_text)
+    return p.scripts
+
+
+def test_generated_html_js_syntax_sse_origin_and_onclick_escaping():
+    """Regression: render_html JS must parse cleanly, block backslash/tab SSE bypasses, and avoid inline onclick JS injection."""
+    ticker_info = {
+        "ticker": "GOOG",
+        "current_price": 180.0,
+        "change_pct": 1.0,
+        "last_trade_date": "2026-06-15",
+        "price_history": {"dates": ["2026-06-15"], "prices": [180.0], "ma50": [175.0], "ma200": [165.0]},
+        "options_data": {"source": "live_yahoo", "calls": [], "puts": [], "selected_dte": 30},
+    }
+    evil_key = "BAD');alert(1);//"
+    indicators = {
+        evil_key: {
+            "id": evil_key,
+            "display_name": "Test",
+            "ratio_tickers": "A / B",
+            "current_value": 1.2,
+            "ma50": 1.1,
+            "diff_ma50_pct": 9.1,
+            "ma50_status": "Above (+9.10%)",
+            "slope_pct": 0.2,
+            "trend_signal": "Rising",
+            "percentile_90d": 75.0,
+            "raw_sentiment_score": 1.5,
+            "market_meaning": "Rising",
+            "history": [1.0, 1.1, 1.15, 1.18, 1.2],
+            "history_dates": ["2026-06-09", "2026-06-10", "2026-06-11", "2026-06-12", "2026-06-15"],
+            "history_ma50": [1.0, 1.05, 1.08, 1.1, 1.1],
+        }
+    }
+    decision = AlignmentDecisionEngine.evaluate(ticker_info, indicators)
+    html_out = DashboardRenderer.render_html(ticker_info, indicators, decision)
+
+    # Must not interpolate indicator key into JS string inside onclick attribute
+    assert "selectFocusIndicator('BAD" not in html_out
+    assert "selectFocusIndicator(this.dataset.key)" in html_out
+
+    # Must enforce WHATWG URL origin equality and reject backslashes/control chars
+    assert "parsedSse.origin !== window.location.origin" in html_out
+    assert r"/[\x00-\x1f\\]/.test(sseUrl)" in html_out
+
+    scripts = _extract_inline_scripts(html_out)
+    assert len(scripts) == 1
+    if shutil.which("node"):
+        with tempfile.TemporaryDirectory() as td:
+            js_path = Path(td) / "dashboard.js"
+            js_path.write_text(scripts[0], encoding="utf-8")
+            res = subprocess.run(["node", "--check", str(js_path)], capture_output=True, text=True)
+            assert res.returncode == 0, f"Generated JS syntax error:\n{res.stderr}"
+
+
+def test_committed_html_dashboards_are_xss_hardened_and_valid_js():
+    """Regression: committed HTML dashboards must stay synced without innerHTML sinks or unvalidated ?sse=."""
+    html_files = [
+        REPO_ROOT / "dashboard.html",
+        REPO_ROOT / "templates" / "dashboard_template.html",
+        REPO_ROOT / "sample_data" / "sample_dashboard_GOOG.html",
+        REPO_ROOT / "sample_data" / "sample_dashboard_NVDA.html",
+        REPO_ROOT / "sample_data" / "sample_dashboard_SOFI.html",
+    ]
+    node_bin = shutil.which("node")
+    with tempfile.TemporaryDirectory() as td:
+        for html_file in html_files:
+            content = html_file.read_text(encoding="utf-8")
+            assert "container.innerHTML" not in content, f"{html_file} still uses container.innerHTML"
+            assert "svg.innerHTML" not in content, f"{html_file} still uses svg.innerHTML"
+            assert "parsedSse.origin !== window.location.origin" in content, f"{html_file} missing SSE origin guard"
+            if node_bin:
+                scripts = _extract_inline_scripts(content)
+                assert scripts, f"{html_file} missing inline script"
+                for idx, js in enumerate(scripts):
+                    js_path = Path(td) / f"{html_file.stem}_{idx}.js"
+                    js_path.write_text(js, encoding="utf-8")
+                    res = subprocess.run([node_bin, "--check", str(js_path)], capture_output=True, text=True)
+                    assert res.returncode == 0, f"{html_file} script#{idx} JS syntax error:\n{res.stderr}"
+
+
+@pytest.mark.parametrize("spot", [12.4, 12.0, 10.0, 5.0, 1.5, 0.5])
+def test_synthetic_option_chain_handles_low_price_stocks(spot):
+    """Regression: stocks trading <= $12.49 must not crash Black-Scholes with zero/negative strikes."""
+    fetcher = MarketDataFetcher()
+    chain = fetcher._generate_synthetic_option_chain("F", spot, 35.0)
+    assert chain["calls"] and chain["puts"]
+    for contract in chain["calls"] + chain["puts"]:
+        assert contract["strike"] > 0
+        assert math.isfinite(contract["mid"])
+        assert math.isfinite(contract["delta"])
+        assert math.isfinite(contract["gamma"])
+
+
+def test_screen_cash_secured_puts_handles_zero_strike_without_crash():
+    """Regression: malformed zero-strike put contract must not raise ZeroDivisionError."""
+    puts = [{"strike": 0.0, "mid": 0.5, "delta": -0.30, "theta": -0.02}]
+    matrix = AlignmentDecisionEngine._screen_cash_secured_puts(puts, spot=100.0, dte=30)
+    assert matrix["balanced"]["annualized_roc"] == 0.0

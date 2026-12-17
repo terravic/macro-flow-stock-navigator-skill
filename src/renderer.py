@@ -735,7 +735,7 @@ class DashboardRenderer:
                 </div>
                 <div class="pane-footer-row">
                     <span class="font-mono text-muted-xs">n={samples_n}d</span>
-                    <button class="mini-inspect-btn" onclick="switchTab('charts'); selectFocusIndicator('{ind_id_esc}');">
+                    <button class="mini-inspect-btn" data-key="{ind_id_esc}" onclick="switchTab('charts'); selectFocusIndicator(this.dataset.key);">
                         Inspect Series &rarr;
                     </button>
                 </div>
@@ -763,7 +763,7 @@ class DashboardRenderer:
                 </div>
                 <div class="pane-footer-row">
                     <span class="text-muted-xs truncate-text" title="{meaning}">{meaning}</span>
-                    <button class="mini-inspect-btn" onclick="selectFocusIndicator('{ind_id_esc}'); document.getElementById('focusVisualizerCard').scrollIntoView({{behavior: 'smooth', block: 'nearest'}});">
+                    <button class="mini-inspect-btn" data-key="{ind_id_esc}" onclick="selectFocusIndicator(this.dataset.key); document.getElementById('focusVisualizerCard').scrollIntoView({{behavior: 'smooth', block: 'nearest'}});">
                         Focus
                     </button>
                 </div>
@@ -774,7 +774,7 @@ class DashboardRenderer:
             is_active_pill = "active" if ind_id == first_ind_key else ""
             macro_pills_html.append(
                 f"""
-            <button class="macro-pill-btn font-mono {is_active_pill}" data-key="{ind_id_esc}" onclick="selectFocusIndicator('{ind_id_esc}')">
+            <button class="macro-pill-btn font-mono {is_active_pill}" data-key="{ind_id_esc}" onclick="selectFocusIndicator(this.dataset.key)">
                 {ratio}
             </button>
             """
@@ -4350,16 +4350,19 @@ class DashboardRenderer:
             const pnlValues = [];
             const zeroLine = [];
 
-            for (let p = low; p <= high; p += step) {{
-                prices.push(p.toFixed(2));
-                zeroLine.push(0);
-                let pnl = 0;
-                if (currentSimStrategy === "CC") {{
-                    pnl = p >= strike ? (strike - stockCost + premium) * 100.0 : (p - stockCost + premium) * 100.0;
-                }} else {{
-                    pnl = p >= strike ? premium * 100.0 : (premium - (strike - p)) * 100.0;
+            if (step > 0) {{
+                for (let i = 0; i <= 40; i++) {{
+                    const p = low + i * step;
+                    prices.push(p.toFixed(2));
+                    zeroLine.push(0);
+                    let pnl = 0;
+                    if (currentSimStrategy === "CC") {{
+                        pnl = p >= strike ? (strike - stockCost + premium) * 100.0 : (p - stockCost + premium) * 100.0;
+                    }} else {{
+                        pnl = p >= strike ? premium * 100.0 : (premium - (strike - p)) * 100.0;
+                    }}
+                    pnlValues.push(pnl.toFixed(2));
                 }}
-                pnlValues.push(pnl.toFixed(2));
             }}
 
             if (payoffChartInstance && hasChartJs) {{
@@ -4489,13 +4492,19 @@ class DashboardRenderer:
             try {{
                 const rawSse = new URLSearchParams(window.location.search).get("sse");
                 const sseUrl = rawSse === null ? "/events" : rawSse;
-                if (!sseUrl.startsWith("/") || sseUrl.startsWith("//") || /[\r\n]/.test(sseUrl)) {{
+                if (!sseUrl.startsWith("/") || sseUrl.startsWith("//") || /[\\x00-\\x1f\\\\]/.test(sseUrl)) {{
                     appendTelemetryLog("[SSE] Rejected non-same-origin telemetry stream URL.");
                     return;
                 }}
-                const es = new EventSource(sseUrl);
+                const parsedSse = new URL(sseUrl, window.location.origin);
+                if (parsedSse.origin !== window.location.origin) {{
+                    appendTelemetryLog("[SSE] Rejected non-same-origin telemetry stream URL.");
+                    return;
+                }}
+                const safeSsePath = parsedSse.pathname + parsedSse.search;
+                const es = new EventSource(safeSsePath);
                 es.onopen = () => {{
-                    appendTelemetryLog(`[SSE] Connected to live telemetry stream (${{sseUrl}}).`);
+                    appendTelemetryLog(`[SSE] Connected to live telemetry stream (${{safeSsePath}}).`);
                 }};
                 es.onmessage = evt => {{
                     try {{
