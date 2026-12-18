@@ -71,7 +71,7 @@ python3 scripts/run_analysis.py --ticker <TICKER> --format json
 2. It computes the 50-day moving average, trend slope, and 90-day percentile rank for each macro indicator.
 3. It screens three distinct risk tiers (Conservative 0.20Δ, Balanced 0.30Δ, Aggressive 0.40Δ) for both **Covered Calls** and **Cash-Secured Puts**.
 4. If `--shares` or `--cash` is supplied, it generates an immediate **Portfolio Positioning & Tailored Options Recommendation** section detailing exact contract capacity, upfront premium income, annualized yield/ROC, break-even cost basis, and assigned return.
-5. It detects institutional **Unusual Option Activity (UOA)** where volume exceeds 1.5x Open Interest.
+5. It detects institutional **Unusual Option Activity (UOA)** where session volume is >= 30 and exceeds 1.4x Open Interest (or >= $50k dollar flow).
 
 ### Step 3: Present the Executive Dashboard & Answer Follow-Up Questions
 Deliver the formatted Markdown or interactive Web UI dashboard directly to the user:

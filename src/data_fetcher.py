@@ -40,6 +40,34 @@ def _resolve_yahoo_range(lookback_days: int) -> str:
     return "5y"
 
 
+def _safe_float(value: Any, default: float = 0.0) -> float:
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return default
+    return parsed if math.isfinite(parsed) else default
+
+
+def _safe_int(value: Any, default: int = 0) -> int:
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return default
+    return int(parsed) if math.isfinite(parsed) else default
+
+
+def _normalize_series_index(series: pd.Series) -> pd.Series:
+    """Normalizes DatetimeIndex to tz-naive UTC midnight so cross-source joins never fail."""
+    if isinstance(series.index, pd.DatetimeIndex):
+        idx = pd.to_datetime(series.index, utc=True).normalize().tz_localize(None)
+        series = pd.Series(series.to_numpy(dtype=float), index=idx)
+    return series.sort_index()
+
+
 def _build_option_contract(
     *,
     strike: float,
@@ -142,23 +170,33 @@ class MarketDataFetcher:
                 headers=self.headers,
                 timeout=self.timeout,
             )
-            if response.status_code != 200:
+            try:
+                if response.status_code != 200:
+                    return None
+                payload = response.json()
+            finally:
+                response.close()
+            if not isinstance(payload, dict):
                 return None
-            result = response.json().get("chart", {}).get("result")
+            chart = payload.get("chart")
+            result = chart.get("result") if isinstance(chart, dict) else None
             if not result:
                 return None
 
-            timestamps = result[0].get("timestamp", [])
-            quotes = result[0].get("indicators", {}).get("quote", [{}])
-            closes = quotes[0].get("close", []) if quotes else []
+            timestamps = result[0].get("timestamp") or []
+            indicators_obj = result[0].get("indicators") or {}
+            quotes = indicators_obj.get("quote") or [{}]
+            closes = quotes[0].get("close") or [] if quotes and isinstance(quotes[0], dict) else []
             if not timestamps or not closes:
                 return None
 
-            clean_pairs = [
-                (ts, float(c))
-                for ts, c in zip(timestamps, closes)
-                if c is not None and not np.isnan(c)
-            ]
+            clean_pairs = []
+            for ts, c in zip(timestamps, closes):
+                if ts is None or c is None or isinstance(c, bool):
+                    continue
+                c_val = float(c)
+                if math.isfinite(c_val) and c_val > 0:
+                    clean_pairs.append((ts, c_val))
             if not clean_pairs:
                 return None
 
@@ -181,7 +219,11 @@ class MarketDataFetcher:
             close_data = df_ticker["Close"]
             if isinstance(close_data, pd.DataFrame):
                 close_data = close_data.iloc[:, 0]
-            series = close_data.dropna().sort_index()
+            series = pd.to_numeric(close_data, errors="coerce").replace([np.inf, -np.inf], np.nan).dropna()
+            series = series[series > 0]
+            if series.empty:
+                return None
+            series = _normalize_series_index(series)
             if not series.index.is_unique:
                 series = series[~series.index.duplicated(keep="last")]
             return series
@@ -189,16 +231,23 @@ class MarketDataFetcher:
             return None
 
     @staticmethod
-    def _fill_synthetic_benchmarks(prices_dict: Dict[str, pd.Series]) -> List[str]:
-        if "SPY" not in prices_dict:
-            return []
+    def _fill_synthetic_benchmarks(
+        prices_dict: Dict[str, pd.Series],
+        already_synthetic: Optional[List[str]] = None,
+    ) -> List[str]:
+        synthetic_benchmarks: List[str] = list(already_synthetic or [])
+        if "SPY" not in prices_dict or len(prices_dict["SPY"]) == 0:
+            return synthetic_benchmarks
         spy = prices_dict["SPY"]
-        spy_last = spy.iloc[-1]
-        synthetic_benchmarks: List[str] = []
+        spy_last = _safe_float(spy.iloc[-1], 0.0)
+        if spy_last <= 0:
+            return synthetic_benchmarks
+        min_required = min(5, len(spy))
         for sym, base_val in _SYNTHETIC_BENCHMARK_DEFAULTS.items():
-            if sym not in prices_dict or len(prices_dict[sym]) < 5:
+            if sym not in prices_dict or len(prices_dict[sym]) < min_required:
                 prices_dict[sym] = (spy / spy_last) * base_val
-                synthetic_benchmarks.append(sym)
+                if sym not in synthetic_benchmarks:
+                    synthetic_benchmarks.append(sym)
         return synthetic_benchmarks
 
     def fetch_market_and_ticker_data(
@@ -253,13 +302,17 @@ class MarketDataFetcher:
                 prices_dict[name] = target_series
                 continue
             series = fetched_macros.get(name)
-            if series is not None and len(series) > 5:
+            if series is not None and len(series) >= 5:
                 prices_dict[name] = series.tail(lookback_days)
 
+        already_synthetic: List[str] = []
         if "SPX" not in prices_dict and "SPY" in prices_dict:
             prices_dict["SPX"] = prices_dict["SPY"] * 10.0
+            already_synthetic.append("SPX")
 
-        synthetic_benchmarks = self._fill_synthetic_benchmarks(prices_dict)
+        synthetic_benchmarks = self._fill_synthetic_benchmarks(
+            prices_dict, already_synthetic=already_synthetic
+        )
 
         ticker_info = self._calculate_ticker_metrics(ticker, target_series, prices_dict.get("SPY"))
         options_source = ticker_info.get("options_data", {}).get("source", "unknown")
@@ -275,13 +328,18 @@ class MarketDataFetcher:
     def _calculate_beta(returns: pd.Series, spy_series: Optional[pd.Series]) -> float:
         if spy_series is None or len(spy_series) <= 10:
             return 1.0
-        spy_returns = spy_series.pct_change().dropna()
-        aligned = pd.DataFrame({"target": returns, "spy": spy_returns}).dropna()
+        target_norm = _normalize_series_index(returns)
+        spy_norm = _normalize_series_index(spy_series)
+        spy_returns = spy_norm.pct_change().replace([np.inf, -np.inf], np.nan).dropna()
+        aligned = pd.DataFrame({"target": target_norm, "spy": spy_returns}).dropna()
         if len(aligned) <= 10:
             return 1.0
         cov_mat = np.cov(aligned["target"], aligned["spy"], ddof=1)
-        var_spy = cov_mat[1, 1]
-        return float(cov_mat[0, 1] / var_spy) if var_spy > 0 else 1.0
+        var_spy = float(cov_mat[1, 1])
+        cov_val = float(cov_mat[0, 1])
+        if not (math.isfinite(var_spy) and math.isfinite(cov_val)) or var_spy <= 0:
+            return 1.0
+        return cov_val / var_spy
 
     def _calculate_ticker_metrics(
         self,
@@ -292,23 +350,24 @@ class MarketDataFetcher:
         """
         Computes real technical metrics: Current Price, 50-MA, 200-MA, RSI(14), Beta, and Volatility.
         """
-        current_price = float(target_series.iloc[-1])
-        prev_price = float(target_series.iloc[-2]) if len(target_series) > 1 else current_price
-        change_pct = ((current_price - prev_price) / prev_price) * 100.0
+        current_price = _safe_float(target_series.iloc[-1], 0.0)
+        prev_price = _safe_float(target_series.iloc[-2], current_price) if len(target_series) > 1 else current_price
+        change_pct = ((current_price - prev_price) / prev_price) * 100.0 if prev_price != 0 else 0.0
 
         n_bars = len(target_series)
         ma50_series = target_series.rolling(min(50, n_bars), min_periods=min(5, n_bars)).mean()
-        ma50 = float(ma50_series.iloc[-1])
+        ma50 = _safe_float(ma50_series.iloc[-1], current_price)
         ma200_series = target_series.rolling(min(200, n_bars), min_periods=min(20, n_bars)).mean()
-        ma200 = float(ma200_series.iloc[-1]) if n_bars >= 20 else ma50
+        ma200 = _safe_float(ma200_series.iloc[-1], ma50) if n_bars >= 20 else ma50
 
         diff_ma50_pct = ((current_price - ma50) / ma50) * 100.0 if ma50 != 0 else 0.0
         diff_ma200_pct = ((current_price - ma200) / ma200) * 100.0 if ma200 != 0 else 0.0
 
         rsi_14 = self._calculate_rsi(target_series, period=14)
 
-        returns = target_series.pct_change().dropna()
-        vol_30d = float(returns.tail(30).std() * math.sqrt(252) * 100.0) if len(returns) >= 5 else 30.0
+        returns = target_series.pct_change().replace([np.inf, -np.inf], np.nan).dropna()
+        raw_vol = float(returns.tail(30).std() * math.sqrt(252) * 100.0) if len(returns) >= 5 else 30.0
+        vol_30d = raw_vol if math.isfinite(raw_vol) else 30.0
         beta = self._calculate_beta(returns, spy_series)
 
         archetype_key = self._classify_archetype(ticker, beta, vol_30d)
@@ -363,11 +422,15 @@ class MarketDataFetcher:
 
     def _fetch_yahoo_crumb(self, session: requests.Session) -> Optional[str]:
         session.headers.update(self.headers)
-        session.get("https://fc.yahoo.com", timeout=self.timeout)
+        seed_resp = session.get("https://fc.yahoo.com", timeout=self.timeout)
+        seed_resp.close()
         crumb_resp = session.get("https://query2.finance.yahoo.com/v1/test/getcrumb", timeout=self.timeout)
-        if crumb_resp.status_code != 200:
-            return None
-        return crumb_resp.text.strip()
+        try:
+            if crumb_resp.status_code != 200:
+                return None
+            return crumb_resp.text.strip()
+        finally:
+            crumb_resp.close()
 
     def _fetch_live_yahoo_option_chain(
         self,
@@ -383,17 +446,22 @@ class MarketDataFetcher:
             encoded_ticker = urllib.parse.quote(ticker, safe="")
             opt_url = f"https://query2.finance.yahoo.com/v7/finance/options/{encoded_ticker}"
             opt_resp = session.get(opt_url, params={"crumb": crumb}, timeout=self.timeout)
-            if opt_resp.status_code != 200:
-                return None
+            try:
+                if opt_resp.status_code != 200:
+                    return None
+                opt_payload = opt_resp.json()
+            finally:
+                opt_resp.close()
 
-            results = opt_resp.json().get("optionChain", {}).get("result")
+            chain_obj = opt_payload.get("optionChain") if isinstance(opt_payload, dict) else None
+            results = chain_obj.get("result") if isinstance(chain_obj, dict) else None
             if not results:
                 return None
 
             chosen = results[0]
-            target_exp_ts = self._select_target_expiration(chosen.get("expirationDates", []))
-            current_opts = chosen.get("options", [])
-            current_exp_ts = current_opts[0].get("expirationDate") if current_opts else None
+            target_exp_ts = self._select_target_expiration(chosen.get("expirationDates") or [])
+            current_opts = chosen.get("options") or []
+            current_exp_ts = current_opts[0].get("expirationDate") if current_opts and isinstance(current_opts[0], dict) else None
 
             if target_exp_ts is not None and target_exp_ts != current_exp_ts:
                 target_resp = session.get(
@@ -401,10 +469,15 @@ class MarketDataFetcher:
                     params={"date": int(target_exp_ts), "crumb": crumb},
                     timeout=self.timeout,
                 )
-                if target_resp.status_code == 200:
-                    target_results = target_resp.json().get("optionChain", {}).get("result")
-                    if target_results:
-                        chosen = target_results[0]
+                try:
+                    if target_resp.status_code == 200:
+                        target_payload = target_resp.json()
+                        target_chain = target_payload.get("optionChain") if isinstance(target_payload, dict) else None
+                        target_results = target_chain.get("result") if isinstance(target_chain, dict) else None
+                        if target_results:
+                            chosen = target_results[0]
+                finally:
+                    target_resp.close()
 
             processed = self._process_yahoo_option_chain(chosen, spot_price, historical_vol)
             if processed and (processed.get("calls") or processed.get("puts")):
@@ -441,12 +514,16 @@ class MarketDataFetcher:
         """Selects the expiration timestamp closest to target_dte (preferring 21-50 DTE)."""
         if not exp_timestamps:
             return None
+        valid_ts = [_safe_int(ts, -1) for ts in exp_timestamps]
+        valid_ts = [ts for ts in valid_ts if ts > 0]
+        if not valid_ts:
+            return None
         now_ts = datetime.now(timezone.utc).timestamp()
-        candidates = [(int(ts), (int(ts) - now_ts) / 86400.0) for ts in exp_timestamps]
+        candidates = [(ts, (ts - now_ts) / 86400.0) for ts in valid_ts]
         in_window = [item for item in candidates if min_dte <= item[1] <= max_dte]
         pool = in_window if in_window else [item for item in candidates if item[1] > 0]
         if not pool:
-            return int(exp_timestamps[0])
+            return valid_ts[0]
         return min(pool, key=lambda item: abs(item[1] - target_dte))[0]
 
     def _parse_yahoo_contracts(
@@ -459,20 +536,25 @@ class MarketDataFetcher:
         iv_samples: List[float],
     ) -> List[Dict[str, Any]]:
         is_call = option_type == "CALL"
-        fallback_iv = historical_vol / 100.0
+        fallback_iv = max(0.05, historical_vol / 100.0)
         parsed: List[Dict[str, Any]] = []
 
         for raw in raw_contracts:
-            strike = float(raw.get("strike", 0.0))
-            bid = float(raw.get("bid", 0.0))
-            ask = float(raw.get("ask", 0.0))
-            last = float(raw.get("lastPrice", 0.0))
+            if not isinstance(raw, dict):
+                continue
+            strike = _safe_float(raw.get("strike"), 0.0)
+            if strike <= 0:
+                continue
+            bid = max(0.0, _safe_float(raw.get("bid"), 0.0))
+            ask = max(0.0, _safe_float(raw.get("ask"), 0.0))
+            last = max(0.0, _safe_float(raw.get("lastPrice"), 0.0))
             mid = round((bid + ask) / 2.0, 2) if (bid > 0 and ask > 0) else last
-            iv = float(raw.get("impliedVolatility", 0.0))
-            vol = int(raw.get("volume", 0) or 0)
-            oi = int(raw.get("openInterest", 0) or 0)
+            iv = _safe_float(raw.get("impliedVolatility"), 0.0)
+            vol = max(0, _safe_int(raw.get("volume"), 0))
+            oi = max(0, _safe_int(raw.get("openInterest"), 0))
             default_itm = strike < spot_price if is_call else strike > spot_price
-            itm = bool(raw.get("inTheMoney", default_itm))
+            raw_itm = raw.get("inTheMoney")
+            itm = default_itm if raw_itm is None else bool(raw_itm)
 
             if 0.05 < iv < 2.5:
                 iv_samples.append(iv)
@@ -500,7 +582,7 @@ class MarketDataFetcher:
                     theta=theta_call if is_call else theta_put,
                     gamma=gamma,
                     vol_oi_ratio=vol_oi,
-                    contract_symbol=raw.get("contractSymbol", ""),
+                    contract_symbol=str(raw.get("contractSymbol") or ""),
                 )
             )
         return parsed
@@ -514,24 +596,27 @@ class MarketDataFetcher:
         """
         Parses live Yahoo Finance option chain JSON and computes Greeks & flow metrics.
         """
-        exp_timestamps = result.get("expirationDates", [])
-        options_list = result.get("options", [])
-        if not exp_timestamps or not options_list:
+        exp_timestamps = [_safe_int(ts, -1) for ts in (result.get("expirationDates") or [])]
+        exp_timestamps = [ts for ts in exp_timestamps if ts > 0]
+        options_list = result.get("options") or []
+        if not exp_timestamps or not options_list or not isinstance(options_list[0], dict):
             return {}
 
         exp_dates = [datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d") for ts in exp_timestamps]
         first_opt = options_list[0]
-        exp_ts = first_opt.get("expirationDate", exp_timestamps[0])
+        exp_ts = _safe_int(first_opt.get("expirationDate"), exp_timestamps[0])
+        if exp_ts <= 0:
+            exp_ts = exp_timestamps[0]
         exp_dt = datetime.fromtimestamp(exp_ts, tz=timezone.utc)
         selected_exp_date = exp_dt.strftime("%Y-%m-%d")
         dte = max(1, (exp_dt - datetime.now(timezone.utc)).days)
 
         iv_samples: List[float] = []
         calls_clean = self._parse_yahoo_contracts(
-            first_opt.get("calls", []), "CALL", spot_price, dte, historical_vol, iv_samples
+            first_opt.get("calls") or [], "CALL", spot_price, dte, historical_vol, iv_samples
         )
         puts_clean = self._parse_yahoo_contracts(
-            first_opt.get("puts", []), "PUT", spot_price, dte, historical_vol, iv_samples
+            first_opt.get("puts") or [], "PUT", spot_price, dte, historical_vol, iv_samples
         )
 
         atm_iv = float(np.median(iv_samples) * 100.0) if iv_samples else historical_vol
@@ -571,7 +656,7 @@ class MarketDataFetcher:
         exp_yymmdd = exp_date.replace("-", "")[2:]
 
         iv_dec = max(0.12, historical_vol / 100.0)
-        atm_iv = round(historical_vol * 1.02, 1)
+        atm_iv = round(max(12.0, historical_vol * 1.02), 1)
 
         spot = max(0.05, float(spot))
         if spot > 150:
@@ -701,8 +786,10 @@ class MarketDataFetcher:
 
         if pd.isna(avg_gain) or pd.isna(avg_loss) or (avg_gain + avg_loss) == 0:
             return 50.0
+        if avg_loss == 0:
+            return 100.0
 
-        rs = avg_gain / (avg_loss if avg_loss != 0 else 1e-6)
+        rs = avg_gain / avg_loss
         return float(100.0 - (100.0 / (1.0 + rs)))
 
     def _classify_archetype(self, ticker: str, beta: float, vol_30d: float) -> str:
@@ -732,18 +819,29 @@ class MarketDataFetcher:
                 params={"crumb": crumb, "modules": "defaultKeyStatistics"},
                 timeout=self.timeout,
             )
-            if resp.status_code != 200:
+            try:
+                if resp.status_code != 200:
+                    return None, None
+                payload = resp.json()
+            finally:
+                resp.close()
+
+            qs = payload.get("quoteSummary") if isinstance(payload, dict) else None
+            results = qs.get("result") if isinstance(qs, dict) else None
+            if not results or not isinstance(results[0], dict):
                 return None, None
 
-            results = resp.json().get("quoteSummary", {}).get("result")
-            if not results:
+            stats = results[0].get("defaultKeyStatistics")
+            if not isinstance(stats, dict):
                 return None, None
-
-            stats = results[0].get("defaultKeyStatistics", {})
-            raw_float = stats.get("shortPercentOfFloat", {}).get("raw")
-            raw_ratio = stats.get("shortRatio", {}).get("raw")
-            short_float = round(float(raw_float) * 100.0, 2) if raw_float is not None else None
-            days_to_cover = round(float(raw_ratio), 2) if raw_ratio is not None else None
+            float_obj = stats.get("shortPercentOfFloat")
+            ratio_obj = stats.get("shortRatio")
+            raw_float = float_obj.get("raw") if isinstance(float_obj, dict) else None
+            raw_ratio = ratio_obj.get("raw") if isinstance(ratio_obj, dict) else None
+            parsed_float = _safe_float(raw_float, float("nan"))
+            parsed_ratio = _safe_float(raw_ratio, float("nan"))
+            short_float = round(parsed_float * 100.0, 2) if math.isfinite(parsed_float) else None
+            days_to_cover = round(parsed_ratio, 2) if math.isfinite(parsed_ratio) else None
             return short_float, days_to_cover
 
     def _fetch_practitioner_metrics(self, ticker: str) -> Dict[str, Any]:
@@ -786,8 +884,8 @@ class MarketDataFetcher:
         for k in strikes:
             c = calls_by_strike.get(k, {})
             p = puts_by_strike.get(k, {})
-            c_gex = c.get("openInterest", 0) * c.get("gamma", 0.0) * spot_sq
-            p_gex = -p.get("openInterest", 0) * p.get("gamma", 0.0) * spot_sq
+            c_gex = _safe_float(c.get("openInterest"), 0.0) * _safe_float(c.get("gamma"), 0.0) * spot_sq
+            p_gex = -_safe_float(p.get("openInterest"), 0.0) * _safe_float(p.get("gamma"), 0.0) * spot_sq
 
             total_call_gex += c_gex
             total_put_gex += p_gex

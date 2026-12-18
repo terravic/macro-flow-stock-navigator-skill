@@ -1,6 +1,6 @@
 # Macro Flow Stock Navigator
 
-**Version:** 1.0.0 | **Supported Harnesses:** Agent Harnesses, AI Assistants | **License:** Apache 2.0 | **Tests:** 9 Passed | **Data:** Real-Time Public Market Data
+**Version:** 1.0.0 | **Supported Harnesses:** Agent Harnesses, AI Assistants | **License:** Apache 2.0 | **Tests:** Automated Pytest Suite | **Data:** Real-Time Public Market Data
 
 Macro Flow Stock Navigator is an algorithmic decision engine and agent skill designed for AI agent harnesses and execution environments complying with the `SKILL.md` specification.
 
@@ -214,7 +214,7 @@ When shares or cash amounts are provided, the dashboard calculates:
 ### 5. Options Selling Playbook & Screener Matrices
 - **Covered Call Screener Table:** Conservative (0.20Δ), Balanced (0.30Δ), and Aggressive (0.40Δ) tiers with strike, premium mid, delta, theta, OTM %, unassigned yield, and downside cushion.
 - **Cash-Secured Put Screener Table:** Conservative, Balanced, and Aggressive tiers with strike, premium mid, delta, theta, OTM %, collateral required, net cost basis, discount %, and annualized ROC.
-- **Unusual Option Activity (UOA):** Real-time detection of high-volume contracts (Volume > 1.5x Open Interest) indicating aggressive institutional positioning.
+- **Unusual Option Activity (UOA):** Real-time detection of high-volume contracts (Volume >= 30 and Vol/OI >= 1.4x or Dollar Flow >= $50k) indicating aggressive institutional positioning.
 
 ---
 
@@ -344,7 +344,7 @@ python3 scripts/run_analysis.py --ticker GOOG --output reports/GOOG_report.md
 ### CLI Parameter Options:
 - `--ticker`, `-t`: Target ticker symbol (default: `GOOG`).
 - `--lookback`, `-l`: Lookback window in trading days (default: `90`).
-- `--format`, `-f`: Output format: `markdown` (default dashboard), `html` (interactive Web UI dashboard), `json`, or `summary`.
+- `--format`, `-f`: Output format: `markdown` (default dashboard), `html` or `canvas` (interactive Web UI dashboard), `json`, or `summary`.
 - `--shares`, `-s`: Number of shares held for tailored Covered Call recommendation (default: `0`).
 - `--cash`, `-c`: Cash capital available for tailored Cash-Secured Put recommendation (default: `0.0`).
 - `--output`, `-o`: File path to save output.
@@ -409,7 +409,8 @@ macro-flow-stock-navigator-skill/
     ├── __init__.py
     ├── test_decision_engine.py       # Unit tests for decision logic & archetypes
     ├── test_end_to_end.py            # End-to-end integration tests (Markdown, JSON, HTML)
-    └── test_indicators.py            # Unit tests for indicator math
+    ├── test_indicators.py            # Unit tests for indicator math
+    └── test_regressions.py           # Regression & security tests across data, math, CLI, and HTML
 ```
 
 ---

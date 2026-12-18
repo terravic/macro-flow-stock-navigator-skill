@@ -163,9 +163,24 @@ _INDICATOR_SPECS = (
 
 
 def _dedupe_series(series: pd.Series) -> pd.Series:
+    if isinstance(series.index, pd.DatetimeIndex) and series.index.tz is not None:
+        idx = pd.to_datetime(series.index, utc=True).normalize().tz_localize(None)
+        series = pd.Series(series.to_numpy(), index=idx)
     if series.index.is_unique:
         return series
     return series[~series.index.duplicated(keep="last")]
+
+
+def _validate_nominal_gdp(nominal_gdp_trillions: Any) -> None:
+    if (
+        isinstance(nominal_gdp_trillions, bool)
+        or not isinstance(nominal_gdp_trillions, (int, float, np.number))
+        or not np.isfinite(nominal_gdp_trillions)
+        or nominal_gdp_trillions <= 0
+    ):
+        raise ValueError(
+            f"nominal_gdp_trillions must be a finite positive number, got {nominal_gdp_trillions!r}"
+        )
 
 
 def _round_ratio(value: float) -> float:
@@ -182,8 +197,8 @@ class MacroIndicatorCalculator:
         """
         Calculates normalized percentage slope over lookback period.
         """
-        clean_s = series.dropna()
-        if len(clean_s) < 3:
+        clean_s = series.replace([np.inf, -np.inf], np.nan).dropna()
+        if len(clean_s) < 3 or lookback < 2:
             return 0.0
 
         window = min(lookback, len(clean_s))
@@ -241,10 +256,7 @@ class MacroIndicatorCalculator:
         Computes metrics for a single ratio indicator.
         """
         if is_spx_gdp:
-            if not np.isfinite(nominal_gdp_trillions) or nominal_gdp_trillions <= 0:
-                raise ValueError(
-                    f"nominal_gdp_trillions must be a finite positive number, got {nominal_gdp_trillions!r}"
-                )
+            _validate_nominal_gdp(nominal_gdp_trillions)
             num_clean = _dedupe_series(num_series).dropna()
             ratio_series = (num_clean * _SPX_TO_MARKET_CAP_TRILLIONS / nominal_gdp_trillions) * 100.0
         else:
@@ -350,13 +362,17 @@ class MacroIndicatorCalculator:
         """
         Computes all 14 multi-dimensional macro indicators.
         """
+        _validate_nominal_gdp(nominal_gdp)
         series_map: Dict[str, pd.Series] = dict(price_data)
-        if "SPX" in price_data:
-            series_map["_SPX"] = price_data["SPX"]
-        elif "SPY" in price_data:
-            series_map["_SPX"] = price_data["SPY"] * 10.0
+        spx_series = price_data.get("SPX")
+        spy_series = price_data.get("SPY")
+        if spx_series is not None and len(spx_series) > 0:
+            series_map["_SPX"] = spx_series
+        elif spy_series is not None and len(spy_series) > 0:
+            series_map["_SPX"] = spy_series * 10.0
 
-        ndx_series = price_data.get("QQQ", price_data.get("NDX"))
+        qqq_series = price_data.get("QQQ")
+        ndx_series = qqq_series if (qqq_series is not None and len(qqq_series) > 0) else price_data.get("NDX")
         if ndx_series is not None and len(ndx_series) > 0:
             series_map["_NDX"] = ndx_series
 

@@ -8,7 +8,9 @@ import hashlib
 import html
 import itertools
 import json
+import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -22,6 +24,24 @@ _OPTION_TIERS = (
     ("balanced", "Balanced (0.30Δ)"),
     ("aggressive", "Aggressive (0.40Δ)"),
 )
+_HEX_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
+
+
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        parsed = float(val)
+    except (TypeError, ValueError):
+        return default
+    return parsed if math.isfinite(parsed) else default
+
+
+def _fmt_signed_pct(val: Any, digits: int = 1) -> str:
+    num = _safe_float(val, 0.0)
+    if num == 0:
+        num = 0.0
+    return f"{num:+.{digits}f}%"
 
 
 def _esc(val: Any) -> str:
@@ -49,12 +69,15 @@ def _detect_linux_theme() -> Optional[str]:
         return "light"
 
     if shutil.which("gsettings"):
+        saw_default = False
         for key in ("color-scheme", "gtk-theme"):
             try:
                 res = subprocess.run(
                     ["gsettings", "get", "org.gnome.desktop.interface", key],
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=1.5,
                 )
             except Exception:
@@ -64,8 +87,13 @@ def _detect_linux_theme() -> Optional[str]:
             out = res.stdout.strip().lower()
             if "dark" in out:
                 return "dark"
-            if "light" in out or "default" in out:
+            if "light" in out:
                 return "light"
+            if key == "color-scheme" and "default" in out:
+                # 'default' defers to gtk-theme; keep checking before concluding light.
+                saw_default = True
+        if saw_default:
+            return "light"
 
     kde_path = os.path.expanduser("~/.config/kdeglobals")
     try:
@@ -90,6 +118,8 @@ def detect_host_system_theme() -> str:
                 ["defaults", "read", "-g", "AppleInterfaceStyle"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=1.5,
             )
             if res.returncode == 0 and "dark" in res.stdout.strip().lower():
@@ -203,10 +233,11 @@ class DashboardRenderer:
                     called_gain = (balanced_cc.get("strike", price) - price + mid_p) * 100.0 * num_contracts
                     cons_income = cons_cc.get("mid", 0.0) * 100 * num_contracts
                     agg_income = agg_cc.get("mid", 0.0) * 100 * num_contracts
+                    called_gain_sign = "+" if called_gain >= 0 else "-"
                     lines.extend([
                         f"- **Recommended Strike:** `${balanced_cc.get('strike', 0.0):.2f}` ({balanced_cc.get('delta', 0.0):+.2f}Δ, ~{balanced_cc.get('otm_pct', 0.0):.1f}% OTM) expiring in `{balanced_cc.get('dte', 30)}d`.",
                         f"- **Est. Income Generated:** `${cc_pos['estimated_income_dollars']:,.2f}` upfront cash premium (`+{balanced_cc.get('yield_unassigned', 0.0):.1f}%` annualized yield).",
-                        f"- **If Called Away:** Total realized gain of `+${called_gain:,.2f}` (`+{balanced_cc.get('return_called_away', 0.0):.1f}%`).",
+                        f"- **If Called Away:** Total realized gain of `{called_gain_sign}${abs(called_gain):,.2f}` (`{_fmt_signed_pct(balanced_cc.get('return_called_away', 0.0))}`).",
                         f"- **Alternative Tiers:** Conservative Strike: `${cons_cc.get('strike', 0.0):.2f}` (`${cons_income:,.2f}` income) | Aggressive Strike: `${agg_cc.get('strike', 0.0):.2f}` (`${agg_income:,.2f}` income).",
                     ])
             else:
@@ -386,15 +417,19 @@ class DashboardRenderer:
         dark_pool_md = f"`{dark_pool_val:.1f}%`" if dark_pool_val is not None else "`N/A (No Live Feed)`"
         moc_md = ticker_info.get("moc_imbalance") or "Unavailable (No Live Feed)"
 
+        gamma_flip_md = _safe_float(opt_data.get("gamma_flip_strike"), price)
+        skew_25d_md = _safe_float(opt_data.get("skew_25d"), 2.0)
+        lottery_md = _safe_float(opt_data.get("lottery_call_ratio"), 10.0)
+
         lines.extend([
             "## 2b. Market Microstructure, Whale Order Flow & Practitioner Signals",
             "",
             "| Microstructure Metric | Observed Value | Strategic Interpretation |",
             "| :--- | :--- | :--- |",
-            f"| **Net Dealer Gamma (GEX)** | `{opt_data.get('net_gex_formatted', '$0M')}` | {opt_data.get('gamma_regime', 'Neutral')} |",
-            f"| **Gamma Flip Safety Floor** | `${opt_data.get('gamma_flip_strike', price):.2f}` | Key institutional threshold: Above = shock absorber, Below = volatility cascade |",
-            f"| **25-Delta Put/Call Skew** | `{opt_data.get('skew_25d', 2.0):+.1f}%` | {opt_data.get('skew_signal', 'Balanced')} |",
-            f"| **Retail 5Δ Call Surge** | `{opt_data.get('lottery_call_ratio', 10.0):.1f}%` | {opt_data.get('lottery_call_signal', 'Normal')} |",
+            f"| **Net Dealer Gamma (GEX)** | `{opt_data.get('net_gex_formatted') or '$0M'}` | {opt_data.get('gamma_regime') or 'Neutral'} |",
+            f"| **Gamma Flip Safety Floor** | `${gamma_flip_md:.2f}` | Key institutional threshold: Above = shock absorber, Below = volatility cascade |",
+            f"| **25-Delta Put/Call Skew** | `{skew_25d_md:+.1f}%` | {opt_data.get('skew_signal') or 'Balanced'} |",
+            f"| **Retail 5Δ Call Surge** | `{lottery_md:.1f}%` | {opt_data.get('lottery_call_signal') or 'Normal'} |",
             f"| **Short Interest (% Float)** | {short_float_md} | Days to Cover: {dtc_md} |",
             f"| **Dark Pool Volume Share** | {dark_pool_md} | Off-exchange institutional block execution (requires live tape) |",
             f"| **Closing MOC Imbalance** | `{moc_md}` | End-of-day institutional closing auction direction |",
@@ -434,7 +469,7 @@ class DashboardRenderer:
             c = cc_matrix.get(tier_key, {})
             if c:
                 lines.append(
-                    f"| **{tier_title}** | `{c.get('delta', 0.0):+.2f}` | `${c.get('strike', 0.0):.2f}` | `${c.get('mid', 0.0):.2f}` | `+{c.get('otm_pct', 0.0):.1f}%` | `+{c.get('yield_unassigned', 0.0):.1f}%` | `+{c.get('return_called_away', 0.0):.1f}%` | `+{c.get('downside_protection', 0.0):.1f}%` | `{c.get('dte', 30)}d` |"
+                    f"| **{tier_title}** | `{_safe_float(c.get('delta'), 0.0):+.2f}` | `${_safe_float(c.get('strike'), 0.0):.2f}` | `${_safe_float(c.get('mid'), 0.0):.2f}` | `{_fmt_signed_pct(c.get('otm_pct', 0.0))}` | `{_fmt_signed_pct(c.get('yield_unassigned', 0.0))}` | `{_fmt_signed_pct(c.get('return_called_away', 0.0))}` | `{_fmt_signed_pct(c.get('downside_protection', 0.0))}` | `{c.get('dte', 30)}d` |"
                 )
 
         lines.extend([
@@ -446,8 +481,9 @@ class DashboardRenderer:
         for tier_key, tier_title in _OPTION_TIERS:
             p = csp_matrix.get(tier_key, {})
             if p:
+                csp_otm_offset = -_safe_float(p.get("otm_pct"), 0.0)
                 lines.append(
-                    f"| **{tier_title}** | `{p.get('delta', 0.0):+.2f}` | `${p.get('strike', 0.0):.2f}` | `${p.get('mid', 0.0):.2f}` | `-{p.get('otm_pct', 0.0):.1f}%` | `${p.get('collateral_required', 0.0):,.0f}` | `${p.get('net_cost_basis', 0.0):.2f}` | `{p.get('discount_pct', 0.0):.1f}%` | `+{p.get('annualized_roc', 0.0):.1f}%` | `{p.get('dte', 30)}d` |"
+                    f"| **{tier_title}** | `{_safe_float(p.get('delta'), 0.0):+.2f}` | `${_safe_float(p.get('strike'), 0.0):.2f}` | `${_safe_float(p.get('mid'), 0.0):.2f}` | `{_fmt_signed_pct(csp_otm_offset)}` | `${_safe_float(p.get('collateral_required'), 0.0):,.0f}` | `${_safe_float(p.get('net_cost_basis'), 0.0):.2f}` | `{_safe_float(p.get('discount_pct'), 0.0):.1f}%` | `{_fmt_signed_pct(p.get('annualized_roc', 0.0))}` | `{p.get('dte', 30)}d` |"
                 )
         lines.append("")
 
@@ -650,12 +686,19 @@ class DashboardRenderer:
         dataset_checksum = hashlib.sha256(checksum_payload.encode("utf-8")).hexdigest()[:16]
         generated_utc = now_utc.strftime("%Y-%m-%d %H:%M:%S UTC")
 
+        equity_source = ticker_info.get("data_provenance", {}).get("equity_source", "yahoo_v8")
+        equity_feed_label = (
+            f"yfinance Historical Feed ({history_len} trading sessions)"
+            if equity_source == "yfinance"
+            else f"Yahoo Finance v8 Chart API ({history_len} trading sessions)"
+        )
+
         provenance_data = {
             "dataset_id": f"MFSN-{ticker}-{last_trade_date.replace('-', '')}",
             "sha256_prefix": dataset_checksum,
             "generated_utc": generated_utc,
             "last_session_close": last_trade_date,
-            "equity_feed": f"Yahoo Finance v8 Chart API ({history_len} trading sessions)",
+            "equity_feed": equity_feed_label,
             "options_feed": options_source_label,
             "macro_ratios_validated": f"{valid_indicators_count} / {len(indicators)} Cross-Asset Pairs Verified",
             "contracts_indexed": f"{total_calls} Calls, {total_puts} Puts ({opt_chain.get('expiration', 'Near-Month')} / {opt_chain.get('dte', 30)} DTE)",
@@ -735,7 +778,7 @@ class DashboardRenderer:
                 </div>
                 <div class="pane-footer-row">
                     <span class="font-mono text-muted-xs">n={samples_n}d</span>
-                    <button class="mini-inspect-btn" data-key="{ind_id_esc}" onclick="switchTab('charts'); selectFocusIndicator(this.dataset.key);">
+                    <button type="button" class="mini-inspect-btn" data-key="{ind_id_esc}" onclick="switchTab('charts'); selectFocusIndicator(this.dataset.key);">
                         Inspect Series &rarr;
                     </button>
                 </div>
@@ -763,7 +806,7 @@ class DashboardRenderer:
                 </div>
                 <div class="pane-footer-row">
                     <span class="text-muted-xs truncate-text" title="{meaning}">{meaning}</span>
-                    <button class="mini-inspect-btn" data-key="{ind_id_esc}" onclick="selectFocusIndicator(this.dataset.key); document.getElementById('focusVisualizerCard').scrollIntoView({{behavior: 'smooth', block: 'nearest'}});">
+                    <button type="button" class="mini-inspect-btn" data-key="{ind_id_esc}" onclick="selectFocusIndicator(this.dataset.key); document.getElementById('focusVisualizerCard').scrollIntoView({{behavior: 'smooth', block: 'nearest'}});">
                         Focus
                     </button>
                 </div>
@@ -774,7 +817,7 @@ class DashboardRenderer:
             is_active_pill = "active" if ind_id == first_ind_key else ""
             macro_pills_html.append(
                 f"""
-            <button class="macro-pill-btn font-mono {is_active_pill}" data-key="{ind_id_esc}" onclick="selectFocusIndicator(this.dataset.key)">
+            <button type="button" class="macro-pill-btn font-mono {is_active_pill}" data-key="{ind_id_esc}" onclick="selectFocusIndicator(this.dataset.key)">
                 {ratio}
             </button>
             """
@@ -806,20 +849,22 @@ class DashboardRenderer:
         for tier_key, tier_title in _OPTION_TIERS:
             c = cc_matrix.get(tier_key, {})
             if c:
+                cc_strike = _safe_float(c.get("strike"), 0.0)
+                cc_mid = _safe_float(c.get("mid"), 0.0)
                 cc_rows_html.append(
                     f"""
                 <tr>
                     <td><b>{tier_title}</b></td>
-                    <td class="font-mono">${c.get('strike', 0.0):.2f}</td>
-                    <td class="font-mono">${c.get('mid', 0.0):.2f}</td>
-                    <td class="font-mono">{c.get('delta', 0.0):+.2f}</td>
-                    <td class="font-mono">{c.get('theta', 0.0):.3f}</td>
-                    <td class="font-mono">+{c.get('otm_pct', 0.0):.1f}%</td>
-                    <td class="font-mono state-positive">+{c.get('yield_unassigned', 0.0):.1f}%</td>
-                    <td class="font-mono state-nominal">+{c.get('return_called_away', 0.0):.1f}%</td>
-                    <td class="font-mono">+{c.get('downside_protection', 0.0):.1f}%</td>
+                    <td class="font-mono">${cc_strike:.2f}</td>
+                    <td class="font-mono">${cc_mid:.2f}</td>
+                    <td class="font-mono">{_safe_float(c.get('delta'), 0.0):+.2f}</td>
+                    <td class="font-mono">{_safe_float(c.get('theta'), 0.0):.3f}</td>
+                    <td class="font-mono">{_fmt_signed_pct(c.get('otm_pct', 0.0))}</td>
+                    <td class="font-mono state-positive">{_fmt_signed_pct(c.get('yield_unassigned', 0.0))}</td>
+                    <td class="font-mono state-nominal">{_fmt_signed_pct(c.get('return_called_away', 0.0))}</td>
+                    <td class="font-mono">{_fmt_signed_pct(c.get('downside_protection', 0.0))}</td>
                     <td>
-                        <button class="mini-inspect-btn" onclick="loadIntoSimulator('CC', {c.get('strike', 0.0)}, {c.get('mid', 0.0)}, {price})">
+                        <button type="button" class="mini-inspect-btn" onclick="loadIntoSimulator('CC', {cc_strike:.4f}, {cc_mid:.4f}, {price:.4f})">
                             Simulate
                         </button>
                     </td>
@@ -832,21 +877,24 @@ class DashboardRenderer:
         for tier_key, tier_title in _OPTION_TIERS:
             p = csp_matrix.get(tier_key, {})
             if p:
+                csp_strike = _safe_float(p.get("strike"), 0.0)
+                csp_mid = _safe_float(p.get("mid"), 0.0)
+                csp_otm_offset = -_safe_float(p.get("otm_pct"), 0.0)
                 csp_rows_html.append(
                     f"""
                 <tr>
                     <td><b>{tier_title}</b></td>
-                    <td class="font-mono">${p.get('strike', 0.0):.2f}</td>
-                    <td class="font-mono">${p.get('mid', 0.0):.2f}</td>
-                    <td class="font-mono">{p.get('delta', 0.0):+.2f}</td>
-                    <td class="font-mono">{p.get('theta', 0.0):.3f}</td>
-                    <td class="font-mono">-{p.get('otm_pct', 0.0):.1f}%</td>
-                    <td class="font-mono">${p.get('collateral_required', 0.0):,.0f}</td>
-                    <td class="font-mono">${p.get('net_cost_basis', 0.0):.2f}</td>
-                    <td class="font-mono state-nominal">{p.get('discount_pct', 0.0):.1f}%</td>
-                    <td class="font-mono state-positive">+{p.get('annualized_roc', 0.0):.1f}%</td>
+                    <td class="font-mono">${csp_strike:.2f}</td>
+                    <td class="font-mono">${csp_mid:.2f}</td>
+                    <td class="font-mono">{_safe_float(p.get('delta'), 0.0):+.2f}</td>
+                    <td class="font-mono">{_safe_float(p.get('theta'), 0.0):.3f}</td>
+                    <td class="font-mono">{_fmt_signed_pct(csp_otm_offset)}</td>
+                    <td class="font-mono">${_safe_float(p.get('collateral_required'), 0.0):,.0f}</td>
+                    <td class="font-mono">${_safe_float(p.get('net_cost_basis'), 0.0):.2f}</td>
+                    <td class="font-mono state-nominal">{_safe_float(p.get('discount_pct'), 0.0):.1f}%</td>
+                    <td class="font-mono state-positive">{_fmt_signed_pct(p.get('annualized_roc', 0.0))}</td>
                     <td>
-                        <button class="mini-inspect-btn" onclick="loadIntoSimulator('CSP', {p.get('strike', 0.0)}, {p.get('mid', 0.0)}, {price})">
+                        <button type="button" class="mini-inspect-btn" onclick="loadIntoSimulator('CSP', {csp_strike:.4f}, {csp_mid:.4f}, {price:.4f})">
                             Simulate
                         </button>
                     </td>
@@ -926,7 +974,7 @@ class DashboardRenderer:
                 <td class="font-mono">{iv:.1f}%</td>
                 <td><span class="badge {itm_badge}">{itm_str}</span></td>
                 <td>
-                    <button class="mini-inspect-btn" onclick="loadIntoSimulator('{strategy_mode}', {strike}, {mid}, {price})">
+                    <button type="button" class="mini-inspect-btn" onclick="loadIntoSimulator('{strategy_mode}', {strike:.4f}, {mid:.4f}, {price:.4f})">
                         Simulate
                     </button>
                 </td>
@@ -936,8 +984,13 @@ class DashboardRenderer:
         chain_rows_rendered = "\n".join(chain_rows_html)
 
         init_cc = cc_matrix.get("balanced", {}) or cc_matrix.get("conservative", {})
-        init_strike = float(init_cc.get("strike", round(price * 1.05, 1)))
-        init_premium = float(init_cc.get("mid", round(price * 0.025, 2)))
+        init_strike = _safe_float(init_cc.get("strike"), round(price * 1.05, 2))
+        init_premium = _safe_float(init_cc.get("mid"), round(price * 0.025, 2))
+        safe_spot_slider = price if price > 0 else 1.0
+        slider_min = max(0.05, round(safe_spot_slider * 0.7, 2))
+        slider_max = max(round(slider_min + 0.1, 2), round(safe_spot_slider * 1.3, 2))
+        slider_step = 0.05 if safe_spot_slider < 10.0 else 0.5
+        slider_val = round(safe_spot_slider, 2 if safe_spot_slider < 10.0 else 1)
 
         signal_badge_class = cls._classify_signal_badge(action_badge)
         iv_rv_spread_val = float(opt_analytics.get("iv_rv_spread", 0.0))
@@ -995,8 +1048,9 @@ class DashboardRenderer:
 
         synthesis = decision.get("unified_synthesis", {})
         traffic_light = _esc(synthesis.get("traffic_light", "YELLOW LIGHT"))
-        traffic_color = _esc(synthesis.get("traffic_color", "#D97706"))
-        composite_score = float(synthesis.get("composite_score", 0.0))
+        raw_traffic_color = str(synthesis.get("traffic_color") or "#D97706").strip()
+        traffic_color = raw_traffic_color if _HEX_COLOR_RE.fullmatch(raw_traffic_color) else "#D97706"
+        composite_score = _safe_float(synthesis.get("composite_score"), 0.0)
         direction_title = _esc(synthesis.get("direction_title", "Neutral / Sideways"))
         verdict_headline = _esc(synthesis.get("verdict_headline", "Market conditions are balanced."))
         pillars = synthesis.get("pillars", {})
@@ -1006,18 +1060,18 @@ class DashboardRenderer:
         p4 = pillars.get("smart_money", {})
         action_data = synthesis.get("plain_dollar_action", {})
         action_directive = _esc(action_data.get("directive", "Maintain disciplined posture"))
-        action_cash = action_data.get("cash_collected_dollars", 0)
-        action_rate_val = action_data.get("rate_val", 0.0)
+        action_cash = int(_safe_float(action_data.get("cash_collected_dollars"), 0.0))
+        action_rate_val = _safe_float(action_data.get("rate_val"), 0.0)
         action_rate_label = _esc(action_data.get("rate_label", "Annualized Return"))
-        action_buffer_val = action_data.get("buffer_val", 0.0)
+        action_buffer_val = _safe_float(action_data.get("buffer_val"), 0.0)
         action_buffer_label = _esc(action_data.get("buffer_label", "Buffer"))
         action_summary = _esc(action_data.get("summary", ""))
 
         opt_data = ticker_info.get("options_data", {})
-        net_gex_str = _esc(opt_data.get("net_gex_formatted", "$0M"))
-        gamma_flip_str = f"${opt_data.get('gamma_flip_strike', price):.2f}"
-        skew_25d_str = f"{opt_data.get('skew_25d', 2.0):+.1f}%"
-        lottery_ratio_str = f"{opt_data.get('lottery_call_ratio', 10.0):.1f}%"
+        net_gex_str = _esc(opt_data.get("net_gex_formatted") or "$0M")
+        gamma_flip_str = f"${_safe_float(opt_data.get('gamma_flip_strike'), price):.2f}"
+        skew_25d_str = f"{_safe_float(opt_data.get('skew_25d'), 2.0):+.1f}%"
+        lottery_ratio_str = f"{_safe_float(opt_data.get('lottery_call_ratio'), 10.0):.1f}%"
         short_float_val = ticker_info.get("short_float_pct")
         dtc_val = ticker_info.get("days_to_cover")
         dark_pool_val = ticker_info.get("dark_pool_ratio_pct")
@@ -1757,6 +1811,12 @@ class DashboardRenderer:
             border-color: var(--viz-teal);
         }}
 
+        button:focus-visible,
+        .heatmap-cell:focus-visible {{
+            outline: 2px solid var(--viz-teal);
+            outline-offset: 2px;
+        }}
+
         .slider-control {{
             display: flex;
             align-items: center;
@@ -2185,18 +2245,18 @@ class DashboardRenderer:
         </section>{portfolio_section_html}
 
         <!-- Navigation Tabs -->
-        <nav class="tab-bar" aria-label="Dashboard Sections">
-            <button class="tab-btn active" onclick="switchTab('overview')">Executive Overview &amp; Topology</button>
-            <button class="tab-btn" onclick="switchTab('indicators')">Macro Indicators ({num_indicators})</button>
-            <button class="tab-btn" onclick="switchTab('charts')">Trend &amp; Factor Charts</button>
-            <button class="tab-btn" onclick="switchTab('playbook')">Options Playbook &amp; Simulator</button>
-            <button class="tab-btn" onclick="switchTab('provenance')">Data Provenance &amp; Validation</button>
+        <nav class="tab-bar" role="tablist" aria-label="Dashboard Sections">
+            <button type="button" class="tab-btn active" role="tab" aria-selected="true" aria-controls="tab-overview" onclick="switchTab('overview')">Executive Overview &amp; Topology</button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-indicators" onclick="switchTab('indicators')">Macro Indicators ({num_indicators})</button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-charts" onclick="switchTab('charts')">Trend &amp; Factor Charts</button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-playbook" onclick="switchTab('playbook')">Options Playbook &amp; Simulator</button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-provenance" onclick="switchTab('provenance')">Data Provenance &amp; Validation</button>
         </nav>
 
         <!-- ========================================================================
              TAB 1: EXECUTIVE OVERVIEW & 3D / NETWORK TOPOLOGY
              ======================================================================== -->
-        <section id="tab-overview" class="tab-content active">
+        <section id="tab-overview" class="tab-content active" role="tabpanel">
             <div class="grid-2">
                 <!-- Archetype & Regime Alignment Pane -->
                 <div class="bento-pane">
@@ -2269,8 +2329,8 @@ class DashboardRenderer:
                     </div>
                     <div class="spatial-viewport" id="relationshipNodeMapViewport">
                         <div class="viewport-overlay-bar">
-                            <button type="button" class="mini-inspect-btn" onclick="zoomNodeMap(1.15)">+</button>
-                            <button type="button" class="mini-inspect-btn" onclick="zoomNodeMap(0.87)">&minus;</button>
+                            <button type="button" class="mini-inspect-btn" aria-label="Zoom in node map" onclick="zoomNodeMap(1.15)">+</button>
+                            <button type="button" class="mini-inspect-btn" aria-label="Zoom out node map" onclick="zoomNodeMap(0.87)">&minus;</button>
                             <button type="button" class="mini-inspect-btn" onclick="resetNodeMapTransform()">Reset</button>
                         </div>
                         <svg id="relationshipNodeMapSvg" viewBox="0 0 640 340" aria-label="Interactive Relationship Node Map"></svg>
@@ -2358,12 +2418,12 @@ class DashboardRenderer:
         <!-- ========================================================================
              TAB 2: MACRO INDICATORS ({num_indicators})
              ======================================================================== -->
-        <section id="tab-indicators" class="tab-content">
+        <section id="tab-indicators" class="tab-content" role="tabpanel">
             <div class="filter-group">
-                <button class="filter-btn active" onclick="filterIndicators('all', this)">All Ratios ({num_indicators})</button>
-                <button class="filter-btn" onclick="filterIndicators('trend-bullish', this)">Bullish / Rising</button>
-                <button class="filter-btn" onclick="filterIndicators('trend-bearish', this)">Bearish / Falling</button>
-                <button class="filter-btn" onclick="filterIndicators('trend-neutral', this)">Neutral / Consolidating</button>
+                <button type="button" class="filter-btn active" onclick="filterIndicators('all', this)">All Ratios ({num_indicators})</button>
+                <button type="button" class="filter-btn" onclick="filterIndicators('trend-bullish', this)">Bullish / Rising</button>
+                <button type="button" class="filter-btn" onclick="filterIndicators('trend-bearish', this)">Bearish / Falling</button>
+                <button type="button" class="filter-btn" onclick="filterIndicators('trend-neutral', this)">Neutral / Consolidating</button>
             </div>
             <div class="grid-4" id="indicatorsGrid">
                 {ind_cards_rendered}
@@ -2373,7 +2433,7 @@ class DashboardRenderer:
         <!-- ========================================================================
              TAB 3: TREND & FACTOR CHARTS
              ======================================================================== -->
-        <section id="tab-charts" class="tab-content">
+        <section id="tab-charts" class="tab-content" role="tabpanel">
             <div class="grid-2">
                 <div class="bento-pane">
                     <div class="pane-header">
@@ -2458,7 +2518,7 @@ class DashboardRenderer:
         <!-- ========================================================================
              TAB 4: OPTIONS PLAYBOOK & SIMULATOR
              ======================================================================== -->
-        <section id="tab-playbook" class="tab-content">
+        <section id="tab-playbook" class="tab-content" role="tabpanel">
             <!-- Strategy Specification Bento Pane -->
             <div class="bento-pane">
                 <div class="pane-header">
@@ -2672,13 +2732,13 @@ class DashboardRenderer:
 
                 <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 12px;">
                     <div class="filter-group" style="margin-bottom: 0;">
-                        <button class="filter-btn active" onclick="filterOptionChain('all', this)">All Contracts</button>
-                        <button class="filter-btn" onclick="filterOptionChain('calls', this)">Calls Only</button>
-                        <button class="filter-btn" onclick="filterOptionChain('puts', this)">Puts Only</button>
-                        <button class="filter-btn" onclick="filterOptionChain('ntm', this)">Near Money (±10%)</button>
+                        <button type="button" class="filter-btn active" onclick="filterOptionChain('all', this)">All Contracts</button>
+                        <button type="button" class="filter-btn" onclick="filterOptionChain('calls', this)">Calls Only</button>
+                        <button type="button" class="filter-btn" onclick="filterOptionChain('puts', this)">Puts Only</button>
+                        <button type="button" class="filter-btn" onclick="filterOptionChain('ntm', this)">Near Money (±10%)</button>
                     </div>
                     <div>
-                        <input type="text" id="chainSearchInput" class="search-input font-mono" placeholder="Filter strike or type..." oninput="searchOptionChain()">
+                        <input type="text" id="chainSearchInput" class="search-input font-mono" aria-label="Filter option chain by strike or type" placeholder="Filter strike or type..." oninput="searchOptionChain()">
                     </div>
                 </div>
 
@@ -2718,10 +2778,10 @@ class DashboardRenderer:
                 </div>
 
                 <div class="strategy-mode-bar">
-                    <button id="modeBtnCC" class="strategy-mode-btn active" onclick="setSimulatorStrategy('CC')">
+                    <button type="button" id="modeBtnCC" class="strategy-mode-btn active" aria-pressed="true" onclick="setSimulatorStrategy('CC')">
                         Covered Call (Long 100 Shares + Short Call)
                     </button>
-                    <button id="modeBtnCSP" class="strategy-mode-btn" onclick="setSimulatorStrategy('CSP')">
+                    <button type="button" id="modeBtnCSP" class="strategy-mode-btn" aria-pressed="false" onclick="setSimulatorStrategy('CSP')">
                         Cash-Secured Put (Short Put + Cash Collateral)
                     </button>
                 </div>
@@ -2729,21 +2789,21 @@ class DashboardRenderer:
                 <div class="grid-3">
                     <div>
                         <label class="cell-label" for="simStockPriceInput">Stock Cost / Spot Price ($)</label>
-                        <input type="number" id="simStockPriceInput" class="search-input font-mono" style="width: 100%; margin-top: 4px;" value="{price:.2f}" step="0.5" onchange="updateSimPayoff()">
+                        <input type="number" id="simStockPriceInput" class="search-input font-mono" style="width: 100%; margin-top: 4px;" value="{price:.2f}" min="0.01" step="0.5" onchange="updateSimPayoff()">
                     </div>
                     <div>
                         <label class="cell-label" for="simStrikeInput">Short Strike Price ($)</label>
-                        <input type="number" id="simStrikeInput" class="search-input font-mono" style="width: 100%; margin-top: 4px;" value="{init_strike:.2f}" step="0.5" onchange="updateSimPayoff()">
+                        <input type="number" id="simStrikeInput" class="search-input font-mono" style="width: 100%; margin-top: 4px;" value="{init_strike:.2f}" min="0.01" step="0.5" onchange="updateSimPayoff()">
                     </div>
                     <div>
                         <label class="cell-label" for="simPremiumInput">Option Premium Received ($)</label>
-                        <input type="number" id="simPremiumInput" class="search-input font-mono" style="width: 100%; margin-top: 4px;" value="{init_premium:.2f}" step="0.05" onchange="updateSimPayoff()">
+                        <input type="number" id="simPremiumInput" class="search-input font-mono" style="width: 100%; margin-top: 4px;" value="{init_premium:.2f}" min="0" step="0.05" onchange="updateSimPayoff()">
                     </div>
                 </div>
 
                 <div class="slider-control">
                     <label for="priceSlider" style="font-weight: 600; min-width: 130px;">Simulated Spot:</label>
-                    <input type="range" id="priceSlider" min="{max(1.0, round(price * 0.7, 1))}" max="{round(price * 1.3, 1)}" step="0.5" value="{round(price, 1)}" oninput="updateSimPayoff()">
+                    <input type="range" id="priceSlider" min="{slider_min}" max="{slider_max}" step="{slider_step}" value="{slider_val}" oninput="updateSimPayoff()">
                     <span id="sliderPriceDisplay" class="font-mono" style="font-size: 15px; font-weight: 700; min-width: 80px;">${price:.2f}</span>
                 </div>
 
@@ -2794,7 +2854,7 @@ class DashboardRenderer:
         <!-- ========================================================================
              TAB 5: DATA PROVENANCE, VALIDATION RECORDS & TELEMETRY (DESIGN.md §2 & §6)
              ======================================================================== -->
-        <section id="tab-provenance" class="tab-content">
+        <section id="tab-provenance" class="tab-content" role="tabpanel">
             <div class="bento-pane">
                 <div class="pane-header">
                     <div>
@@ -2922,6 +2982,12 @@ class DashboardRenderer:
         let payoffChartInstance = null;
         let currentFocusKey = {first_ind_key_js};
         let currentSimStrategy = "CC";
+        let currentChainFilter = "all";
+
+        function safeNum(val, fallback) {{
+            const parsed = Number(val);
+            return (val !== null && val !== undefined && val !== "" && Number.isFinite(parsed)) ? parsed : fallback;
+        }}
 
         // Interactive Relationship Node Map Viewport State
         const nodeMapState = {{
@@ -3076,18 +3142,27 @@ class DashboardRenderer:
 
             keys.forEach(key => {{
                 const ind = INDICATORS_DATA[key] || {{}};
-                const pctl = parseFloat(ind.percentile_90d || 50.0);
+                const pctl = safeNum(ind.percentile_90d, 50.0);
                 const bg = computeHeatmapColor(pctl);
                 const highContrastText = pctl > 32 ? "#FFFFFF" : "var(--text-primary)";
                 const subText = pctl > 32 ? "rgba(255,255,255,0.82)" : "var(--text-secondary)";
 
                 const cell = document.createElement("div");
                 cell.className = "heatmap-cell";
+                cell.setAttribute("role", "button");
+                cell.tabIndex = 0;
                 cell.style.backgroundColor = bg;
                 cell.title = `${{ind.display_name || key}}: ${{ind.market_meaning || ""}}`;
-                cell.addEventListener("click", () => {{
+                const activateCell = () => {{
                     switchTab("charts");
                     selectFocusIndicator(key);
+                }};
+                cell.addEventListener("click", activateCell);
+                cell.addEventListener("keydown", e => {{
+                    if (e.key === "Enter" || e.key === " ") {{
+                        e.preventDefault();
+                        activateCell();
+                    }}
                 }});
 
                 const ratioEl = document.createElement("div");
@@ -3177,7 +3252,7 @@ class DashboardRenderer:
             nodes.push({{
                 id: "OPTIONS",
                 label: optStrat.split("/")[0].trim().slice(0, 18),
-                sub: "IV " + ((PLAYBOOK_DATA.options_analytics && PLAYBOOK_DATA.options_analytics.iv_atm) || 25) + "%",
+                sub: "IV " + safeNum(PLAYBOOK_DATA.options_analytics && PLAYBOOK_DATA.options_analytics.iv_atm, 25) + "%",
                 x: optX,
                 y: optY,
                 r: 17,
@@ -3190,23 +3265,28 @@ class DashboardRenderer:
             const rx = 248;
             const ry = 132;
             indKeys.forEach((k, idx) => {{
-                const ind = INDICATORS_DATA[k];
+                const ind = INDICATORS_DATA[k] || {{}};
                 const angle = (idx / indKeys.length) * Math.PI * 2 - Math.PI / 2;
                 const nx = cx + Math.cos(angle) * rx;
                 const ny = cy + Math.sin(angle) * ry;
                 const ratio = ind.ratio_tickers || k;
+                const trendStr = String(ind.trend_signal || "");
 
                 let nodeColor = VIZ_PALETTE.teal;
-                if (favSet.has(ratio) || (ind.trend_signal && ind.trend_signal.includes("Rising") && k !== "VIX_SPX" && k !== "GLD_SPX")) {{
+                if (favSet.has(ratio)) {{
                     nodeColor = VIZ_PALETTE.emerald;
-                }} else if (hostSet.has(ratio) || (ind.trend_signal && ind.trend_signal.includes("Falling") && k !== "VIX_SPX" && k !== "GLD_SPX")) {{
+                }} else if (hostSet.has(ratio)) {{
+                    nodeColor = VIZ_PALETTE.rose;
+                }} else if (trendStr.includes("Rising") && k !== "VIX_SPX" && k !== "GLD_SPX" && k !== "VIX9D_VIX") {{
+                    nodeColor = VIZ_PALETTE.emerald;
+                }} else if (trendStr.includes("Falling") && k !== "VIX_SPX" && k !== "GLD_SPX" && k !== "VIX9D_VIX") {{
                     nodeColor = VIZ_PALETTE.rose;
                 }}
 
                 nodes.push({{
                     id: k,
                     label: ratio,
-                    sub: (ind.percentile_90d || 50).toFixed(0) + "p",
+                    sub: safeNum(ind.percentile_90d, 50).toFixed(0) + "p",
                     x: nx,
                     y: ny,
                     r: 15,
@@ -3416,8 +3496,8 @@ class DashboardRenderer:
             const callPts = [];
             calls.slice(0, 12).forEach((c, idx) => {{
                 const moneyness = Math.max(-1.1, Math.min(1.1, ((c.strike - spot) / spot) * 6.0));
-                const ivNorm = Math.max(-0.6, Math.min(0.85, ((c.impliedVolatility || 25) - 25) / 30));
-                const deltaZ = ((c.delta || 0.5) - 0.5) * 1.8;
+                const ivNorm = Math.max(-0.6, Math.min(0.85, (safeNum(c.impliedVolatility, 25) - 25) / 30));
+                const deltaZ = (safeNum(c.delta, 0.5) - 0.5) * 1.8;
                 const proj = project3DPoint(moneyness, ivNorm, deltaZ, width, height, yaw, pitch, zoom);
                 callPts.push({{ ...proj, strike: c.strike, iv: c.impliedVolatility, color: VIZ_PALETTE.teal, type: "CALL" }});
             }});
@@ -3425,8 +3505,8 @@ class DashboardRenderer:
             const putPts = [];
             puts.slice(0, 12).forEach((p, idx) => {{
                 const moneyness = Math.max(-1.1, Math.min(1.1, ((p.strike - spot) / spot) * 6.0));
-                const ivNorm = Math.max(-0.6, Math.min(0.85, ((p.impliedVolatility || 25) - 25) / 30));
-                const deltaZ = (Math.abs(p.delta || -0.5) - 0.5) * 1.8;
+                const ivNorm = Math.max(-0.6, Math.min(0.85, (safeNum(p.impliedVolatility, 25) - 25) / 30));
+                const deltaZ = (Math.abs(safeNum(p.delta, -0.5)) - 0.5) * 1.8;
                 const proj = project3DPoint(moneyness, ivNorm, deltaZ, width, height, yaw, pitch, zoom);
                 putPts.push({{ ...proj, strike: p.strike, iv: p.impliedVolatility, color: VIZ_PALETTE.indigo, type: "PUT" }});
             }});
@@ -3652,11 +3732,17 @@ class DashboardRenderer:
                 ctx.setLineDash(ds.dash || []);
 
                 ctx.beginPath();
+                let started = false;
                 pts.forEach((p, idx) => {{
+                    if (p === null || !Number.isFinite(Number(p))) return;
                     const px = padLeft + idx * stepX;
-                    const py = padTop + plotH - ((p - minVal) / range) * plotH;
-                    if (idx === 0) ctx.moveTo(px, py);
-                    else ctx.lineTo(px, py);
+                    const py = padTop + plotH - ((Number(p) - minVal) / range) * plotH;
+                    if (!started) {{
+                        ctx.moveTo(px, py);
+                        started = true;
+                    }} else {{
+                        ctx.lineTo(px, py);
+                    }}
                 }});
                 ctx.stroke();
                 ctx.setLineDash([]);
@@ -3666,12 +3752,17 @@ class DashboardRenderer:
                 ctx.fillStyle = tokens.textSecondary;
                 ctx.textAlign = "center";
                 ctx.textBaseline = "top";
-                const numLabels = Math.min(5, xLabels.length);
-                for (let i = 0; i < numLabels; i++) {{
-                    const idx = Math.floor((i / (numLabels - 1)) * (xLabels.length - 1));
-                    const px = padLeft + (idx / (xLabels.length - 1)) * plotW;
-                    const lbl = xLabels[idx] || "";
-                    ctx.fillText(lbl.length > 7 ? lbl.slice(5) : lbl, px, padTop + plotH + 6);
+                if (xLabels.length === 1) {{
+                    const lbl = String(xLabels[0] || "");
+                    ctx.fillText(lbl.length > 7 ? lbl.slice(5) : lbl, padLeft + plotW / 2, padTop + plotH + 6);
+                }} else {{
+                    const numLabels = Math.min(5, xLabels.length);
+                    for (let i = 0; i < numLabels; i++) {{
+                        const idx = Math.floor((i / (numLabels - 1)) * (xLabels.length - 1));
+                        const px = padLeft + (idx / (xLabels.length - 1)) * plotW;
+                        const lbl = String(xLabels[idx] || "");
+                        ctx.fillText(lbl.length > 7 ? lbl.slice(5) : lbl, px, padTop + plotH + 6);
+                    }}
                 }}
             }}
         }}
@@ -3732,8 +3823,8 @@ class DashboardRenderer:
 
             const dataCoords = [];
             keys.forEach((k, i) => {{
-                const ind = indicators[k];
-                const pctl = Math.max(0, Math.min(100, ind.percentile_90d || 50));
+                const ind = indicators[k] || {{}};
+                const pctl = Math.max(0, Math.min(100, safeNum(ind.percentile_90d, 50)));
                 const dRadius = (radius * pctl) / 100;
                 const a = i * angleStep - Math.PI / 2;
                 dataCoords.push({{
@@ -3766,14 +3857,20 @@ class DashboardRenderer:
 
         // Tab Switching (Preserves scroll/viewport state)
         function switchTab(tabId) {{
-            document.querySelectorAll(".tab-btn").forEach(btn => btn.classList.remove("active"));
+            document.querySelectorAll(".tab-btn").forEach(btn => {{
+                btn.classList.remove("active");
+                btn.setAttribute("aria-selected", "false");
+            }});
             document.querySelectorAll(".tab-content").forEach(content => content.classList.remove("active"));
 
             const activeBtn = Array.from(document.querySelectorAll(".tab-btn")).find(btn => {{
                 const onclick = btn.getAttribute("onclick") || "";
                 return onclick.includes(`'${{tabId}}'`) || onclick.includes(`"${{tabId}}"`);
             }});
-            if (activeBtn) activeBtn.classList.add("active");
+            if (activeBtn) {{
+                activeBtn.classList.add("active");
+                activeBtn.setAttribute("aria-selected", "true");
+            }}
 
             const activeContent = document.getElementById("tab-" + tabId);
             if (activeContent) activeContent.classList.add("active");
@@ -3827,10 +3924,12 @@ class DashboardRenderer:
 
             const badgeEl = document.getElementById("focusBadge");
             if (badgeEl) {{
-                badgeEl.innerText = ind.trend_signal;
-                const statusClass = ind.ma50_status.includes("Above") || ind.trend_signal.includes("Rising")
+                const maStatus = String(ind.ma50_status || "");
+                const trendSig = String(ind.trend_signal || "");
+                badgeEl.innerText = trendSig;
+                const statusClass = maStatus.includes("Above") || trendSig.includes("Rising")
                     ? "trend-bullish"
-                    : (ind.ma50_status.includes("Below") || ind.trend_signal.includes("Falling") ? "trend-bearish" : "trend-neutral");
+                    : (maStatus.includes("Below") || trendSig.includes("Falling") ? "trend-bearish" : "trend-neutral");
                 badgeEl.className = "badge " + statusClass;
             }}
 
@@ -3847,8 +3946,10 @@ class DashboardRenderer:
             const values = ind.history || [];
             const ma50 = ind.history_ma50 || [];
 
-            const isBullish = ind.ma50_status.includes("Above") || ind.trend_signal.includes("Rising");
-            const isBearish = ind.ma50_status.includes("Below") || ind.trend_signal.includes("Falling");
+            const maStatus = String(ind.ma50_status || "");
+            const trendSig = String(ind.trend_signal || "");
+            const isBullish = maStatus.includes("Above") || trendSig.includes("Rising");
+            const isBearish = maStatus.includes("Below") || trendSig.includes("Falling");
             const lineColor = isBullish ? VIZ_PALETTE.emerald : (isBearish ? VIZ_PALETTE.rose : VIZ_PALETTE.teal);
             const fillColor = isBullish ? "rgba(5, 150, 105, 0.10)" : (isBearish ? "rgba(225, 29, 72, 0.10)" : "rgba(13, 148, 136, 0.10)");
 
@@ -3935,9 +4036,11 @@ class DashboardRenderer:
             renderFocusChart(currentFocusKey);
 
             for (const key in INDICATORS_DATA) {{
-                const ind = INDICATORS_DATA[key];
-                const isBullish = ind.ma50_status.includes("Above") || ind.trend_signal.includes("Rising");
-                const isBearish = ind.ma50_status.includes("Below") || ind.trend_signal.includes("Falling");
+                const ind = INDICATORS_DATA[key] || {{}};
+                const maStatus = String(ind.ma50_status || "");
+                const trendSig = String(ind.trend_signal || "");
+                const isBullish = maStatus.includes("Above") || trendSig.includes("Rising");
+                const isBearish = maStatus.includes("Below") || trendSig.includes("Falling");
                 const lineColor = isBullish ? VIZ_PALETTE.emerald : (isBearish ? VIZ_PALETTE.rose : VIZ_PALETTE.teal);
                 const fillColor = isBullish ? "rgba(5, 150, 105, 0.08)" : (isBearish ? "rgba(225, 29, 72, 0.08)" : "rgba(13, 148, 136, 0.08)");
 
@@ -4018,7 +4121,7 @@ class DashboardRenderer:
                     const percentiles = [];
                     for (const k in INDICATORS_DATA) {{
                         labels.push(INDICATORS_DATA[k].ratio_tickers || INDICATORS_DATA[k].display_name);
-                        percentiles.push(INDICATORS_DATA[k].percentile_90d || 50.0);
+                        percentiles.push(safeNum(INDICATORS_DATA[k].percentile_90d, 50.0));
                     }}
 
                     radarChartInstance = new Chart(ctxRadar, {{
@@ -4088,8 +4191,10 @@ class DashboardRenderer:
                 const values = ind.history || [];
                 const ma50 = ind.history_ma50 || [];
 
-                const isBullish = ind.ma50_status.includes("Above") || ind.trend_signal.includes("Rising");
-                const isBearish = ind.ma50_status.includes("Below") || ind.trend_signal.includes("Falling");
+                const maStatus = String(ind.ma50_status || "");
+                const trendSig = String(ind.trend_signal || "");
+                const isBullish = maStatus.includes("Above") || trendSig.includes("Rising");
+                const isBearish = maStatus.includes("Below") || trendSig.includes("Falling");
                 const lineColor = isBullish ? VIZ_PALETTE.emerald : (isBearish ? VIZ_PALETTE.rose : VIZ_PALETTE.teal);
                 const fillColor = isBullish ? "rgba(5, 150, 105, 0.08)" : (isBearish ? "rgba(225, 29, 72, 0.08)" : "rgba(13, 148, 136, 0.08)");
 
@@ -4139,37 +4244,39 @@ class DashboardRenderer:
             }}
         }}
 
-        // Option Chain Filtering
-        function filterOptionChain(filterType, btn) {{
-            document.querySelectorAll("#tab-playbook .filter-btn").forEach(b => b.classList.remove("active"));
-            btn.classList.add("active");
-
+        // Option Chain Filtering (composes active type filter and search query)
+        function applyOptionChainFilters() {{
+            const searchEl = document.getElementById("chainSearchInput");
+            const query = searchEl ? searchEl.value.toUpperCase().trim() : "";
             const rows = document.querySelectorAll("#chainTableBody tr");
             rows.forEach(row => {{
                 const type = row.getAttribute("data-type");
                 const isNear = row.getAttribute("data-near") === "true";
-
-                if (filterType === "all") {{
-                    row.style.display = "";
-                }} else if (filterType === "calls" && type === "CALL") {{
-                    row.style.display = "";
-                }} else if (filterType === "puts" && type === "PUT") {{
-                    row.style.display = "";
-                }} else if (filterType === "ntm" && isNear) {{
-                    row.style.display = "";
-                }} else {{
-                    row.style.display = "none";
+                let matchesFilter = false;
+                if (currentChainFilter === "all") {{
+                    matchesFilter = true;
+                }} else if (currentChainFilter === "calls" && type === "CALL") {{
+                    matchesFilter = true;
+                }} else if (currentChainFilter === "puts" && type === "PUT") {{
+                    matchesFilter = true;
+                }} else if (currentChainFilter === "ntm" && isNear) {{
+                    matchesFilter = true;
                 }}
+                const text = (row.innerText || row.textContent || "").toUpperCase();
+                const matchesQuery = !query || text.includes(query);
+                row.style.display = (matchesFilter && matchesQuery) ? "" : "none";
             }});
         }}
 
+        function filterOptionChain(filterType, btn) {{
+            currentChainFilter = filterType;
+            document.querySelectorAll("#tab-playbook .filter-btn").forEach(b => b.classList.remove("active"));
+            if (btn) btn.classList.add("active");
+            applyOptionChainFilters();
+        }}
+
         function searchOptionChain() {{
-            const query = document.getElementById("chainSearchInput").value.toUpperCase().trim();
-            const rows = document.querySelectorAll("#chainTableBody tr");
-            rows.forEach(row => {{
-                const text = row.innerText.toUpperCase();
-                row.style.display = text.includes(query) ? "" : "none";
-            }});
+            applyOptionChainFilters();
         }}
 
         // Options Payoff Simulator
@@ -4179,24 +4286,35 @@ class DashboardRenderer:
             const btnCSP = document.getElementById("modeBtnCSP");
             if (strat === "CC") {{
                 btnCC.classList.add("active");
+                btnCC.setAttribute("aria-pressed", "true");
                 btnCSP.classList.remove("active");
+                btnCSP.setAttribute("aria-pressed", "false");
             }} else {{
                 btnCSP.classList.add("active");
+                btnCSP.setAttribute("aria-pressed", "true");
                 btnCC.classList.remove("active");
+                btnCC.setAttribute("aria-pressed", "false");
             }}
             updateSimPayoff();
         }}
 
         function loadIntoSimulator(strat, strike, premium, spot) {{
+            const safeSpot = safeNum(spot, CURRENT_PRICE > 0 ? CURRENT_PRICE : 1.0);
+            const safeStrike = safeNum(strike, safeSpot);
+            const safePremium = Math.max(0, safeNum(premium, 0.0));
             setSimulatorStrategy(strat);
-            document.getElementById("simStockPriceInput").value = spot.toFixed(2);
-            document.getElementById("simStrikeInput").value = strike.toFixed(2);
-            document.getElementById("simPremiumInput").value = premium.toFixed(2);
+            document.getElementById("simStockPriceInput").value = safeSpot.toFixed(2);
+            document.getElementById("simStrikeInput").value = safeStrike.toFixed(2);
+            document.getElementById("simPremiumInput").value = safePremium.toFixed(2);
 
             const slider = document.getElementById("priceSlider");
-            slider.min = Math.max(1.0, (spot * 0.70)).toFixed(1);
-            slider.max = (spot * 1.30).toFixed(1);
-            slider.value = spot.toFixed(1);
+            const minVal = Math.max(0.05, safeSpot * 0.70);
+            const maxVal = Math.max(minVal + 0.10, safeSpot * 1.30);
+            const decimals = safeSpot < 10 ? 2 : 1;
+            slider.min = minVal.toFixed(decimals);
+            slider.max = maxVal.toFixed(decimals);
+            slider.step = safeSpot < 10 ? "0.05" : "0.5";
+            slider.value = safeSpot.toFixed(decimals);
 
             switchTab("playbook");
             updateSimPayoff();
@@ -4274,12 +4392,17 @@ class DashboardRenderer:
         }}
 
         function updateSimPayoff() {{
-            const stockCost = parseFloat(document.getElementById("simStockPriceInput").value) || CURRENT_PRICE;
-            const strike = parseFloat(document.getElementById("simStrikeInput").value) || CURRENT_PRICE;
-            const premium = parseFloat(document.getElementById("simPremiumInput").value) || (CURRENT_PRICE * 0.02);
+            const fallbackSpot = (Number.isFinite(CURRENT_PRICE) && CURRENT_PRICE > 0) ? CURRENT_PRICE : 1.0;
+            const rawStock = parseFloat(document.getElementById("simStockPriceInput").value);
+            const stockCost = (Number.isFinite(rawStock) && rawStock > 0) ? rawStock : fallbackSpot;
+            const rawStrike = parseFloat(document.getElementById("simStrikeInput").value);
+            const strike = (Number.isFinite(rawStrike) && rawStrike > 0) ? rawStrike : stockCost;
+            const rawPremium = parseFloat(document.getElementById("simPremiumInput").value);
+            const premium = (Number.isFinite(rawPremium) && rawPremium >= 0) ? rawPremium : 0.0;
 
             const slider = document.getElementById("priceSlider");
-            const simPrice = parseFloat(slider.value);
+            const rawSimPrice = parseFloat(slider.value);
+            const simPrice = (Number.isFinite(rawSimPrice) && rawSimPrice >= 0) ? rawSimPrice : stockCost;
             document.getElementById("sliderPriceDisplay").innerText = "$" + simPrice.toFixed(2);
 
             const pctMove = ((simPrice - stockCost) / stockCost) * 100.0;
@@ -4428,7 +4551,10 @@ class DashboardRenderer:
             if (!payload || typeof payload !== "object") return;
             if (payload.ticker_info) {{
                 TICKER_INFO = {{ ...TICKER_INFO, ...payload.ticker_info }};
-                CURRENT_PRICE = parseFloat(TICKER_INFO.current_price || CURRENT_PRICE);
+                const parsedPrice = parseFloat(TICKER_INFO.current_price);
+                if (Number.isFinite(parsedPrice) && parsedPrice > 0) {{
+                    CURRENT_PRICE = parsedPrice;
+                }}
                 if (TICKER_INFO.price_history) HISTORY_DATA = TICKER_INFO.price_history;
             }}
             if (payload.macro_indicators) {{
@@ -4449,13 +4575,27 @@ class DashboardRenderer:
             const chgEl = document.getElementById("execTickerChange");
             if (chgEl && TICKER_INFO.change_pct !== undefined) {{
                 const chg = parseFloat(TICKER_INFO.change_pct);
-                chgEl.innerText = (chg >= 0 ? "+" : "") + chg.toFixed(2) + "%";
-                chgEl.className = "ticker-change font-mono " + (chg >= 0 ? "state-positive" : "state-critical");
+                if (Number.isFinite(chg)) {{
+                    const normChg = chg === 0 ? 0.0 : chg;
+                    chgEl.innerText = (normChg >= 0 ? "+" : "") + normChg.toFixed(2) + "%";
+                    chgEl.className = "ticker-change font-mono " + (normChg >= 0 ? "state-positive" : "state-critical");
+                }}
             }}
             const alignEl = document.getElementById("execAlignmentScore");
             if (alignEl && DECISION_DATA.alignment_score !== undefined) {{
                 const sc = parseFloat(DECISION_DATA.alignment_score);
-                alignEl.innerText = (sc >= 0 ? "+" : "") + sc.toFixed(1) + " / 100";
+                if (Number.isFinite(sc)) {{
+                    alignEl.innerText = (sc >= 0 ? "+" : "") + sc.toFixed(1) + " / 100";
+                }}
+            }}
+            const sigEl = document.getElementById("execSignalBadge");
+            if (sigEl && DECISION_DATA.signal_badge) {{
+                const badgeText = String(DECISION_DATA.signal_badge);
+                sigEl.innerText = badgeText;
+                const badgeCls = (badgeText.includes("BUY") || badgeText.includes("ACCUMULATE"))
+                    ? "badge-signal-buy"
+                    : ((badgeText.includes("SELL") || badgeText.includes("REDUCE")) ? "badge-signal-sell" : "badge-signal-neutral");
+                sigEl.className = "badge " + badgeCls;
             }}
 
             // Re-render visualizers without resetting scroll or camera state
@@ -4469,6 +4609,17 @@ class DashboardRenderer:
                     priceChartInstance.data.datasets[1].data = HISTORY_DATA.ma50;
                     priceChartInstance.data.datasets[2].data = HISTORY_DATA.ma200;
                     priceChartInstance.update("none");
+                }}
+                if (radarChartInstance) {{
+                    const rLabels = [];
+                    const rPctl = [];
+                    for (const k in INDICATORS_DATA) {{
+                        rLabels.push(INDICATORS_DATA[k].ratio_tickers || INDICATORS_DATA[k].display_name || k);
+                        rPctl.push(safeNum(INDICATORS_DATA[k].percentile_90d, 50.0));
+                    }}
+                    radarChartInstance.data.labels = rLabels;
+                    radarChartInstance.data.datasets[0].data = rPctl;
+                    radarChartInstance.update("none");
                 }}
                 renderFocusChart(currentFocusKey);
             }} else {{

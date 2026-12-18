@@ -25,6 +25,16 @@ def _clamp(value: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, value))
 
 
+def _num(value: Any, default: float) -> float:
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return default
+    return parsed if math.isfinite(parsed) else default
+
+
 class AlignmentDecisionEngine:
     """
     Synthesizes macro indicators, archetype sensitivities, and technicals
@@ -40,8 +50,9 @@ class AlignmentDecisionEngine:
         """
         Executes full decision alignment workflow.
         """
-        archetype_key = ticker_info.get("archetype_key", "MEGA_CAP_TECH")
-        archetype = STOCK_ARCHETYPES.get(archetype_key, STOCK_ARCHETYPES["MEGA_CAP_TECH"])
+        raw_archetype_key = ticker_info.get("archetype_key", "MEGA_CAP_TECH")
+        archetype_key = raw_archetype_key if raw_archetype_key in STOCK_ARCHETYPES else "MEGA_CAP_TECH"
+        archetype = STOCK_ARCHETYPES[archetype_key]
         weights = archetype["indicator_weights"]
 
         alignment_score, favorable_forces, hostile_forces = cls._compute_alignment_score(indicators, weights)
@@ -172,8 +183,8 @@ class AlignmentDecisionEngine:
         """
         Determines the stock action signal and conviction level.
         """
-        diff_ma50 = ticker_info.get("diff_ma50_pct", 0.0)
-        rsi = ticker_info.get("rsi_14", 50.0)
+        diff_ma50 = _num(ticker_info.get("diff_ma50_pct"), 0.0)
+        rsi = _num(ticker_info.get("rsi_14"), 50.0)
 
         if score >= ALIGNMENT_THRESHOLDS["STRONG_BUY"]:
             if diff_ma50 >= -2.0 and rsi < 72:
@@ -254,8 +265,8 @@ class AlignmentDecisionEngine:
         spot: float,
         limit: int = 15,
     ) -> List[Dict[str, Any]]:
-        nearest = heapq.nsmallest(limit, contracts, key=lambda c: abs(c.get("strike", 0.0) - spot))
-        nearest.sort(key=lambda c: c.get("strike", 0.0))
+        nearest = heapq.nsmallest(limit, contracts, key=lambda c: abs(_num(c.get("strike"), 0.0) - spot))
+        nearest.sort(key=lambda c: _num(c.get("strike"), 0.0))
         return nearest
 
     @classmethod
@@ -269,14 +280,14 @@ class AlignmentDecisionEngine:
         Generates tactical option strategies tailored to macro alignment and ticker volatility,
         with deep focus on Selling Covered Calls and Selling Cash-Secured Puts.
         """
-        price = ticker_info.get("current_price", 100.0)
-        vol = ticker_info.get("historical_vol_30d", 30.0)
-        rsi = ticker_info.get("rsi_14", 50.0)
-        options_data = ticker_info.get("options_data", {})
+        price = _num(ticker_info.get("current_price"), 100.0)
+        vol = _num(ticker_info.get("historical_vol_30d"), 30.0)
+        rsi = _num(ticker_info.get("rsi_14"), 50.0)
+        options_data = ticker_info.get("options_data") or {}
 
-        calls = options_data.get("calls", [])
-        puts = options_data.get("puts", [])
-        dte = options_data.get("selected_dte", 30)
+        calls = options_data.get("calls") or []
+        puts = options_data.get("puts") or []
+        dte = int(_num(options_data.get("selected_dte"), 30))
 
         analytics = cls._analyze_options_chain(ticker_info, options_data)
         cc_matrix = cls._screen_covered_calls(calls, price, dte)
@@ -341,13 +352,13 @@ class AlignmentDecisionEngine:
         Calculates key options indicators: IV Rank, IV/RV spread, PCR (Vol & OI),
         Max Pain Theory Strike, and 30-day Expected Move cone.
         """
-        price = float(ticker_info.get("current_price", 100.0))
-        hv_30d = float(ticker_info.get("historical_vol_30d", 30.0))
-        iv_atm = float(options_data.get("implied_volatility_atm", hv_30d))
-        dte = int(options_data.get("selected_dte", 30))
+        price = _num(ticker_info.get("current_price"), 100.0)
+        hv_30d = _num(ticker_info.get("historical_vol_30d"), 30.0)
+        iv_atm = _num(options_data.get("implied_volatility_atm"), hv_30d)
+        dte = int(_num(options_data.get("selected_dte"), 30))
 
-        calls = options_data.get("calls", [])
-        puts = options_data.get("puts", [])
+        calls = options_data.get("calls") or []
+        puts = options_data.get("puts") or []
 
         iv_rv_spread = round(iv_atm - hv_30d, 1)
 
@@ -356,21 +367,21 @@ class AlignmentDecisionEngine:
         iv_rank = round(_clamp(((iv_atm - min_iv_est) / (max_iv_est - min_iv_est)) * 100.0, 0.0, 100.0), 1)
         iv_percentile = round(_clamp(iv_rank * 0.95 + 5.0, 0.0, 100.0), 1)
 
-        total_call_vol = sum(c.get("volume", 0) for c in calls)
-        total_put_vol = sum(p.get("volume", 0) for p in puts)
+        total_call_vol = sum(int(_num(c.get("volume"), 0)) for c in calls)
+        total_put_vol = sum(int(_num(p.get("volume"), 0)) for p in puts)
         pcr_vol = round(total_put_vol / total_call_vol, 2) if total_call_vol > 0 else 1.0
 
-        total_call_oi = sum(c.get("openInterest", 0) for c in calls)
-        total_put_oi = sum(p.get("openInterest", 0) for p in puts)
+        total_call_oi = sum(int(_num(c.get("openInterest"), 0)) for c in calls)
+        total_put_oi = sum(int(_num(p.get("openInterest"), 0)) for p in puts)
         pcr_oi = round(total_put_oi / total_call_oi, 2) if total_call_oi > 0 else 1.0
 
         max_pain = cls._calculate_max_pain(calls, puts, price)
 
         t_fraction = max(1, dte) / 365.0
-        expected_move = round(price * (iv_atm / 100.0) * math.sqrt(t_fraction), 2)
+        expected_move = round(max(0.0, price) * (iv_atm / 100.0) * math.sqrt(t_fraction), 2)
         expected_upper = round(price + expected_move, 2)
         expected_lower = round(price - expected_move, 2)
-        expected_move_pct = round((expected_move / price) * 100.0, 1)
+        expected_move_pct = round((expected_move / price) * 100.0, 1) if price > 0 else 0.0
 
         return {
             "iv_atm": round(iv_atm, 1),
@@ -398,11 +409,11 @@ class AlignmentDecisionEngine:
         call_oi_by_strike: Dict[float, float] = {}
         put_oi_by_strike: Dict[float, float] = {}
         for c in calls:
-            k = c.get("strike", 0)
-            call_oi_by_strike[k] = call_oi_by_strike.get(k, 0.0) + c.get("openInterest", 0)
+            k = _num(c.get("strike"), 0.0)
+            call_oi_by_strike[k] = call_oi_by_strike.get(k, 0.0) + _num(c.get("openInterest"), 0.0)
         for p in puts:
-            k = p.get("strike", 0)
-            put_oi_by_strike[k] = put_oi_by_strike.get(k, 0.0) + p.get("openInterest", 0)
+            k = _num(p.get("strike"), 0.0)
+            put_oi_by_strike[k] = put_oi_by_strike.get(k, 0.0) + _num(p.get("openInterest"), 0.0)
 
         all_strikes = sorted(set(call_oi_by_strike) | set(put_oi_by_strike))
         if not all_strikes:
@@ -443,32 +454,37 @@ class AlignmentDecisionEngine:
         Screens optimal OTM call strikes across Conservative (0.20Δ), Balanced (0.30Δ),
         and Aggressive (0.40Δ) tiers for Selling Covered Calls.
         """
-        otm_calls = [c for c in calls if c.get("strike", 0) >= spot] or calls
+        otm_calls = [c for c in calls if _num(c.get("strike"), 0.0) >= spot] or calls
         if not otm_calls:
             return {tier: {} for tier, _ in _DELTA_TIERS}
 
         annualizer = 365.0 / max(1, dte)
         matrix: Dict[str, Any] = {}
         for tier_key, target_delta in _DELTA_TIERS:
-            best = min(otm_calls, key=lambda c: abs(c.get("delta", 0.5) - target_delta))
-            strike = best.get("strike", spot * 1.05)
-            mid = best.get("mid", best.get("lastPrice", spot * 0.02))
-            otm_pct = round(((strike - spot) / spot) * 100.0, 1)
-
-            # Annualized Yield if Unassigned: (Premium / Spot) * (365 / DTE) * 100
-            yield_unassigned = round((mid / spot) * annualizer * 100.0, 1)
-            # Total Return if Called Away: ((Strike - Spot + Premium) / Spot) * 100
-            return_called = round(((strike - spot + mid) / spot) * 100.0, 1)
-            # Downside Cushion Buffer: (Premium / Spot) * 100
-            downside_buf = round((mid / spot) * 100.0, 1)
+            best = min(otm_calls, key=lambda c: abs(_num(c.get("delta"), 0.5) - target_delta))
+            strike = _num(best.get("strike"), spot * 1.05)
+            mid = _num(best.get("mid"), _num(best.get("lastPrice"), spot * 0.02))
+            if spot > 0:
+                otm_pct = round(((strike - spot) / spot) * 100.0, 1)
+                # Annualized Yield if Unassigned: (Premium / Spot) * (365 / DTE) * 100
+                yield_unassigned = round((mid / spot) * annualizer * 100.0, 1)
+                # Total Return if Called Away: ((Strike - Spot + Premium) / Spot) * 100
+                return_called = round(((strike - spot + mid) / spot) * 100.0, 1)
+                # Downside Cushion Buffer: (Premium / Spot) * 100
+                downside_buf = round((mid / spot) * 100.0, 1)
+            else:
+                otm_pct = 0.0
+                yield_unassigned = 0.0
+                return_called = 0.0
+                downside_buf = 0.0
 
             matrix[tier_key] = {
                 "tier_name": f"{int(target_delta * 100)}Δ Tier",
                 "strike": strike,
-                "delta": best.get("delta", target_delta),
-                "theta": best.get("theta", -0.05),
-                "bid": best.get("bid", mid * 0.95),
-                "ask": best.get("ask", mid * 1.05),
+                "delta": _num(best.get("delta"), target_delta),
+                "theta": _num(best.get("theta"), -0.05),
+                "bid": _num(best.get("bid"), mid * 0.95),
+                "ask": _num(best.get("ask"), mid * 1.05),
                 "mid": mid,
                 "otm_pct": otm_pct,
                 "yield_unassigned": yield_unassigned,
@@ -484,7 +500,7 @@ class AlignmentDecisionEngine:
         Screens optimal OTM put strikes across Conservative (0.20Δ), Balanced (0.30Δ),
         and Aggressive (0.40Δ) tiers for Selling Cash-Secured Puts.
         """
-        otm_puts = [p for p in puts if p.get("strike", 0) <= spot] or puts
+        otm_puts = [p for p in puts if _num(p.get("strike"), 0.0) <= spot] or puts
         if not otm_puts:
             return {tier: {} for tier, _ in _DELTA_TIERS}
 
@@ -492,26 +508,26 @@ class AlignmentDecisionEngine:
         matrix: Dict[str, Any] = {}
         for tier_key, target_delta in _DELTA_TIERS:
             # Put deltas are negative (-0.20, -0.30, -0.40).
-            best = min(otm_puts, key=lambda p: abs(abs(p.get("delta", -0.5)) - target_delta))
-            strike = best.get("strike", spot * 0.95)
-            mid = best.get("mid", best.get("lastPrice", spot * 0.02))
-            otm_pct = round(((spot - strike) / spot) * 100.0, 1)
+            best = min(otm_puts, key=lambda p: abs(abs(_num(p.get("delta"), -0.5)) - target_delta))
+            strike = _num(best.get("strike"), spot * 0.95)
+            mid = _num(best.get("mid"), _num(best.get("lastPrice"), spot * 0.02))
+            otm_pct = round(((spot - strike) / spot) * 100.0, 1) if spot > 0 else 0.0
 
             # Collateral required per contract = Strike * 100
             collateral = round(strike * 100.0, 2)
             # Net Effective Cost Basis if assigned = Strike - Premium
             net_cost = round(strike - mid, 2)
-            discount_pct = round(((spot - net_cost) / spot) * 100.0, 1)
+            discount_pct = round(((spot - net_cost) / spot) * 100.0, 1) if spot > 0 else 0.0
             # Annualized Return on Collateral (ROC) = (Premium / Strike) * (365 / DTE) * 100
             annualized_roc = round((mid / strike) * annualizer * 100.0, 1) if strike > 0 else 0.0
 
             matrix[tier_key] = {
                 "tier_name": f"{int(target_delta * 100)}Δ Tier",
                 "strike": strike,
-                "delta": best.get("delta", -target_delta),
-                "theta": best.get("theta", -0.05),
-                "bid": best.get("bid", mid * 0.95),
-                "ask": best.get("ask", mid * 1.05),
+                "delta": _num(best.get("delta"), -target_delta),
+                "theta": _num(best.get("theta"), -0.05),
+                "bid": _num(best.get("bid"), mid * 0.95),
+                "ask": _num(best.get("ask"), mid * 1.05),
                 "mid": mid,
                 "otm_pct": otm_pct,
                 "collateral_required": collateral,
@@ -540,27 +556,27 @@ class AlignmentDecisionEngine:
 
         for opt_type, label, contracts, otm_sentiment, itm_sentiment in side_specs:
             for contract in contracts:
-                vol = contract.get("volume", 0)
-                vol_oi = contract.get("vol_oi_ratio", 0.0)
-                mid = contract.get("mid", contract.get("lastPrice", 0.0))
+                vol = int(_num(contract.get("volume"), 0))
+                vol_oi = _num(contract.get("vol_oi_ratio"), 0.0)
+                mid = _num(contract.get("mid"), _num(contract.get("lastPrice"), 0.0))
                 dollar_flow = round(vol * mid * 100.0, 2)
 
                 if vol < 30 or (vol_oi < 1.4 and dollar_flow < 50000.0):
                     continue
 
-                strike = contract.get("strike", spot)
+                strike = _num(contract.get("strike"), spot)
                 is_otm = strike >= spot if opt_type == "CALL" else strike <= spot
                 uoa_candidates.append({
                     "option_type": opt_type,
                     "strike": strike,
-                    "contract": contract.get("contractSymbol", f"{label} ${strike}"),
+                    "contract": contract.get("contractSymbol") or f"{label} ${strike}",
                     "volume": vol,
-                    "open_interest": contract.get("openInterest", 0),
+                    "open_interest": int(_num(contract.get("openInterest"), 0)),
                     "vol_oi_ratio": vol_oi,
                     "mid_price": mid,
                     "dollar_flow": dollar_flow,
                     "sentiment": otm_sentiment if is_otm else itm_sentiment,
-                    "in_the_money": contract.get("inTheMoney", False),
+                    "in_the_money": bool(contract.get("inTheMoney", False)),
                 })
 
         uoa_candidates.sort(key=lambda x: x["dollar_flow"], reverse=True)
@@ -590,10 +606,10 @@ class AlignmentDecisionEngine:
         options_data: Dict[str, Any],
         alignment_score: float,
     ) -> float:
-        tech_score = 10.0 if ticker_info.get("diff_ma50_pct", 0.0) > 0 else -10.0
-        tech_score += 10.0 if ticker_info.get("diff_ma200_pct", 0.0) > 0 else -10.0
+        tech_score = 10.0 if _num(ticker_info.get("diff_ma50_pct"), 0.0) > 0 else -10.0
+        tech_score += 10.0 if _num(ticker_info.get("diff_ma200_pct"), 0.0) > 0 else -10.0
 
-        gex_regime = options_data.get("gamma_regime", "")
+        gex_regime = str(options_data.get("gamma_regime") or "")
         if "POSITIVE GAMMA" in gex_regime:
             gamma_score = 15.0
         elif "NEGATIVE GAMMA" in gex_regime:
@@ -661,7 +677,7 @@ class AlignmentDecisionEngine:
 
         vix9d_vix = indicators.get("VIX9D_VIX", {}).get("trend_signal", "Neutral")
         vix_spx = indicators.get("VIX_SPX", {}).get("trend_signal", "Neutral")
-        lottery_ratio = options_data.get("lottery_call_ratio", 10.0)
+        lottery_ratio = _num(options_data.get("lottery_call_ratio"), 10.0)
         if "Rising" in vix9d_vix or "Rising" in vix_spx:
             mood_status = "Anxious / Guarded"
             mood_text = "Elevated put hedging; short-term downside anxiety elevated."
@@ -672,7 +688,7 @@ class AlignmentDecisionEngine:
             mood_status = "Calm & Orderly"
             mood_text = "Market sentiment calm; volatility orderly without panic spikes."
 
-        flip_strike = options_data.get("gamma_flip_strike", price * 0.95)
+        flip_strike = _num(options_data.get("gamma_flip_strike"), price * 0.95)
         if price >= flip_strike:
             smart_money_status = "Supportive Floor"
             smart_money_text = f"Positive dealer gamma cushion above ${flip_strike:.2f} floor."
@@ -715,12 +731,12 @@ class AlignmentDecisionEngine:
         best_cc: Dict[str, Any],
     ) -> Dict[str, Any]:
         if composite_score >= 0:
-            strike = best_csp.get("strike", round(price * 0.92, 2))
-            premium = best_csp.get("mid", 0.0)
-            buffer_pct = best_csp.get("otm_pct", 8.0)
-            net_cost = best_csp.get("net_cost_basis", round(strike - premium, 2))
+            strike = _num(best_csp.get("strike"), round(price * 0.92, 2))
+            premium = _num(best_csp.get("mid"), 0.0)
+            buffer_pct = _num(best_csp.get("otm_pct"), 8.0)
+            net_cost = _num(best_csp.get("net_cost_basis"), round(strike - premium, 2))
             cash_upfront = int(round(premium * 100))
-            ann_roc = best_csp.get("annualized_roc", 18.0)
+            ann_roc = _num(best_csp.get("annualized_roc"), 18.0)
             return {
                 "headline": f"Get Paid ${cash_upfront} Today to Buy {ticker} at an {buffer_pct:.1f}% Discount",
                 "directive": f"Sell ${strike:.2f} Put ({selected_dte} DTE)",
@@ -738,11 +754,11 @@ class AlignmentDecisionEngine:
                 ],
             }
 
-        strike = best_cc.get("strike", round(price * 1.05, 2))
-        premium = best_cc.get("mid", 0.0)
-        upside_pct = best_cc.get("otm_pct", 5.0)
+        strike = _num(best_cc.get("strike"), round(price * 1.05, 2))
+        premium = _num(best_cc.get("mid"), 0.0)
+        upside_pct = _num(best_cc.get("otm_pct"), 5.0)
         cash_upfront = int(round(premium * 100))
-        ann_yield = best_cc.get("yield_unassigned", 18.0)
+        ann_yield = _num(best_cc.get("yield_unassigned"), 18.0)
         max_profit = int(round((strike - price + premium) * 100))
         return {
             "headline": f"Collect ${cash_upfront} Defense Cash on Your {ticker} Shares",

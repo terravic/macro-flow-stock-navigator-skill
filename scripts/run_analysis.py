@@ -9,6 +9,7 @@ import os
 import re
 import math
 import argparse
+import tempfile
 
 _PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, _PROJECT_ROOT)
@@ -20,6 +21,25 @@ from src.renderer import DashboardRenderer
 from src.config import DEFAULT_NOMINAL_GDP_TRILLIONS
 
 _TICKER_RE = re.compile(r"[A-Z0-9^._=-]{1,16}")
+_VALID_FORMATS = ("markdown", "json", "summary", "html", "canvas")
+
+
+def _atomic_write_utf8(path: str, content: str) -> None:
+    """Atomically writes UTF-8 text via a sibling temp file (Windows-safe: closed before replace)."""
+    target_path = os.path.abspath(path)
+    target_dir = os.path.dirname(target_path)
+    os.makedirs(target_dir, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(dir=target_dir, prefix=".mfsn_", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as tmp_file:
+            tmp_file.write(content)
+        os.replace(tmp_path, target_path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
 
 
 def _configure_utf8_stdio() -> None:
@@ -44,16 +64,32 @@ def run_navigator(
     """
     Executes the macro alignment workflow and returns rendered output.
     """
-    ticker = (ticker or "").upper().strip()
+    if not isinstance(ticker, str):
+        raise ValueError(f"Invalid --ticker value: {ticker!r}")
+    ticker = ticker.upper().strip()
     if not ticker or not _TICKER_RE.fullmatch(ticker):
         raise ValueError(f"Invalid --ticker value: {ticker!r}")
     if isinstance(lookback_days, bool) or not isinstance(lookback_days, int) or lookback_days <= 0:
         raise ValueError(f"--lookback must be a positive integer, got {lookback_days!r}")
-    if not math.isfinite(nominal_gdp) or nominal_gdp <= 0:
+    if output_format not in _VALID_FORMATS:
+        raise ValueError(
+            f"Invalid --format value: {output_format!r}. Expected one of: {', '.join(_VALID_FORMATS)}"
+        )
+    if (
+        isinstance(nominal_gdp, bool)
+        or not isinstance(nominal_gdp, (int, float))
+        or not math.isfinite(nominal_gdp)
+        or nominal_gdp <= 0
+    ):
         raise ValueError(f"--gdp must be a finite positive number, got {nominal_gdp!r}")
     if isinstance(shares_held, bool) or not isinstance(shares_held, int) or shares_held < 0:
         raise ValueError(f"--shares must be an integer >= 0, got {shares_held!r}")
-    if not math.isfinite(cash_available) or cash_available < 0:
+    if (
+        isinstance(cash_available, bool)
+        or not isinstance(cash_available, (int, float))
+        or not math.isfinite(cash_available)
+        or cash_available < 0
+    ):
         raise ValueError(f"--cash must be a finite number >= 0, got {cash_available!r}")
     if output_file is not None and not str(output_file).strip():
         raise ValueError("--output path must not be empty")
@@ -85,7 +121,7 @@ def run_navigator(
             "html": DashboardRenderer.render_html,
             "canvas": DashboardRenderer.render_html,
             "markdown": DashboardRenderer.render_markdown,
-        }.get(output_format, DashboardRenderer.render_markdown)
+        }[output_format]
         rendered = render_fn(
             ticker_info=ticker_info,
             indicators=indicators,
@@ -95,9 +131,7 @@ def run_navigator(
         )
 
     if output_file is not None:
-        os.makedirs(os.path.dirname(os.path.abspath(output_file)), exist_ok=True)
-        with open(output_file, "w", encoding="utf-8") as f:
-            f.write(rendered)
+        _atomic_write_utf8(output_file, rendered)
         try:
             rel_output = os.path.relpath(output_file, _PROJECT_ROOT)
         except ValueError:
@@ -125,9 +159,9 @@ def main():
     )
     parser.add_argument(
         "--format", "-f",
-        choices=["markdown", "json", "summary", "html", "canvas"],
+        choices=list(_VALID_FORMATS),
         default="markdown",
-        help="Output format: 'markdown', 'json', 'summary', 'html' (Canvas UI interactive dashboard)"
+        help="Output format: 'markdown', 'json', 'summary', 'html', or 'canvas' (interactive Web UI dashboard)"
     )
     parser.add_argument(
         "--output", "-o",

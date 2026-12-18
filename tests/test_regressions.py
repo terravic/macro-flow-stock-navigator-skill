@@ -21,9 +21,17 @@ from scripts.run_analysis import run_navigator
 from src.config import STOCK_ARCHETYPES
 from src.data_fetcher import MarketDataFetcher
 from src.decision_engine import AlignmentDecisionEngine
-from src.renderer import DashboardRenderer
+from src.indicators import MacroIndicatorCalculator
+from src.renderer import DashboardRenderer, _detect_linux_theme
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+@pytest.fixture(autouse=True)
+def _isolate_ambient_proxy_env(monkeypatch):
+    """Prevents ambient HTTP(S)_PROXY env vars from polluting mocked offline tests."""
+    for var in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+        monkeypatch.delenv(var, raising=False)
 
 
 def test_occ_option_put_not_misclassified_as_call_for_c_tickers():
@@ -247,16 +255,20 @@ def test_pyproject_setuptools_package_discovery_preserves_src():
     "kwargs,match",
     [
         ({"ticker": ""}, "Invalid --ticker"),
+        ({"ticker": 123}, "Invalid --ticker"),
         ({"ticker": "../etc/passwd"}, "Invalid --ticker"),
         ({"ticker": "</script>"}, "Invalid --ticker"),
         ({"lookback_days": 0}, "--lookback"),
         ({"lookback_days": -10}, "--lookback"),
+        ({"output_format": "xml"}, "Invalid --format"),
         ({"nominal_gdp": 0.0}, "--gdp"),
         ({"nominal_gdp": -1.0}, "--gdp"),
+        ({"nominal_gdp": True}, "--gdp"),
         ({"nominal_gdp": float("nan")}, "--gdp"),
         ({"nominal_gdp": float("inf")}, "--gdp"),
         ({"shares_held": -1}, "--shares"),
         ({"cash_available": -50.0}, "--cash"),
+        ({"cash_available": True}, "--cash"),
         ({"cash_available": float("nan")}, "--cash"),
         ({"output_file": ""}, "--output"),
         ({"output_file": "   "}, "--output"),
@@ -275,6 +287,8 @@ def test_cli_exits_nonzero_on_empty_output_and_handles_cp1252_utf8(tmp_path, mon
         [sys.executable, str(REPO_ROOT / "scripts" / "run_analysis.py"), "--ticker", "GOOG", "--output", ""],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         env=env,
     )
     assert proc.returncode == 2
@@ -414,7 +428,13 @@ def test_generated_html_js_syntax_sse_origin_and_onclick_escaping():
         with tempfile.TemporaryDirectory() as td:
             js_path = Path(td) / "dashboard.js"
             js_path.write_text(scripts[0], encoding="utf-8")
-            res = subprocess.run(["node", "--check", str(js_path)], capture_output=True, text=True)
+            res = subprocess.run(
+                ["node", "--check", str(js_path)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
             assert res.returncode == 0, f"Generated JS syntax error:\n{res.stderr}"
 
 
@@ -440,7 +460,13 @@ def test_committed_html_dashboards_are_xss_hardened_and_valid_js():
                 for idx, js in enumerate(scripts):
                     js_path = Path(td) / f"{html_file.stem}_{idx}.js"
                     js_path.write_text(js, encoding="utf-8")
-                    res = subprocess.run([node_bin, "--check", str(js_path)], capture_output=True, text=True)
+                    res = subprocess.run(
+                        [node_bin, "--check", str(js_path)],
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                    )
                     assert res.returncode == 0, f"{html_file} script#{idx} JS syntax error:\n{res.stderr}"
 
 
@@ -462,3 +488,266 @@ def test_screen_cash_secured_puts_handles_zero_strike_without_crash():
     puts = [{"strike": 0.0, "mid": 0.5, "delta": -0.30, "theta": -0.02}]
     matrix = AlignmentDecisionEngine._screen_cash_secured_puts(puts, spot=100.0, dte=30)
     assert matrix["balanced"]["annualized_roc"] == 0.0
+
+
+def test_yahoo_null_option_and_short_interest_fields_do_not_abort(monkeypatch):
+    """P1: JSON null fields in Yahoo option chains and quoteSummary must not discard valid data."""
+    fetcher = MarketDataFetcher()
+    future_ts = int(datetime.now(timezone.utc).timestamp()) + 30 * 86400
+    raw_chain = {
+        "expirationDates": [None, future_ts],
+        "options": [
+            {
+                "expirationDate": None,
+                "calls": [
+                    {"strike": None, "bid": 1.0, "ask": 1.2},  # skipped malformed strike
+                    {
+                        "strike": 105.0,
+                        "bid": None,
+                        "ask": None,
+                        "lastPrice": 2.1,
+                        "impliedVolatility": None,
+                        "volume": None,
+                        "openInterest": 150,
+                        "inTheMoney": None,
+                        "contractSymbol": None,
+                    },
+                ],
+                "puts": [
+                    {
+                        "strike": 95.0,
+                        "bid": 1.4,
+                        "ask": 1.6,
+                        "lastPrice": 1.5,
+                        "impliedVolatility": 0.30,
+                        "volume": 80,
+                        "openInterest": 200,
+                        "contractSymbol": "TEST270101P00095000",
+                    }
+                ],
+            }
+        ],
+    }
+    processed = fetcher._process_yahoo_option_chain(raw_chain, spot_price=100.0, historical_vol=28.0)
+    assert processed["source"] == "live_yahoo"
+    assert len(processed["calls"]) == 1
+    assert processed["calls"][0]["strike"] == 105.0
+    assert processed["calls"][0]["mid"] == 2.1
+    assert processed["calls"][0]["contractSymbol"] == ""
+
+    # quoteSummary with null shortPercentOfFloat must still preserve valid shortRatio
+    fake_resp = MagicMock()
+    fake_resp.status_code = 200
+    fake_resp.json.return_value = {
+        "quoteSummary": {
+            "result": [
+                {"defaultKeyStatistics": {"shortPercentOfFloat": None, "shortRatio": {"raw": 2.45}}}
+            ]
+        }
+    }
+    monkeypatch.setattr(fetcher, "_fetch_yahoo_crumb", lambda session: "crumb123")
+    monkeypatch.setattr("requests.Session.get", lambda self, *a, **k: fake_resp)
+    short_float, dtc = fetcher._fetch_short_interest_stats("GOOG")
+    assert short_float is None
+    assert dtc == 2.45
+
+
+def test_zero_prev_price_inf_returns_and_small_gain_rsi(monkeypatch):
+    """P1: Zero previous bar must not raise ZeroDivisionError, and tiny all-gain RSI must be 100.0."""
+    fetcher = MarketDataFetcher()
+    dates = pd.date_range("2026-01-01", periods=10, freq="B")
+    series = pd.Series([10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 0.0, 10.0], index=dates)
+    monkeypatch.setattr(fetcher, "fetch_option_chain", lambda t, s, v: fetcher._generate_synthetic_option_chain(t, s, v))
+    monkeypatch.setattr(
+        fetcher,
+        "_fetch_practitioner_metrics",
+        lambda t: {"short_float_pct": None, "days_to_cover": None, "dark_pool_ratio_pct": None, "moc_imbalance": "Unavailable (No Live Feed)"},
+    )
+    info = fetcher._calculate_ticker_metrics("TEST", series, None)
+    assert info["change_pct"] == 0.0
+    assert math.isfinite(info["historical_vol_30d"])
+    assert math.isfinite(info["beta"])
+
+    tiny_gains = pd.Series([1.0 + i * 1e-7 for i in range(20)])
+    assert fetcher._calculate_rsi(tiny_gains, period=14) == pytest.approx(100.0)
+
+
+def test_yfinance_tz_aware_series_joins_cleanly_with_tz_naive_spy_and_indicators(monkeypatch):
+    """P1: TZ-aware yfinance DatetimeIndex must align with tz-naive Yahoo v8 SPY without TypeError."""
+    tz_dates = pd.date_range("2026-01-01", periods=25, freq="B", tz="America/New_York")
+    naive_dates = pd.date_range("2026-01-01", periods=25, freq="B")
+    tz_df = pd.DataFrame({"Close": np.linspace(100.0, 125.0, 25)}, index=tz_dates)
+
+    fake_yf = MagicMock()
+    fake_yf.download.return_value = tz_df
+    monkeypatch.setitem(sys.modules, "yfinance", fake_yf)
+
+    fetcher = MarketDataFetcher()
+    yf_series = fetcher._fetch_series_from_yfinance("TEST", "1y")
+    assert yf_series is not None
+    assert yf_series.index.tz is None
+
+    spy_series = pd.Series(np.linspace(500.0, 520.0, 25), index=naive_dates)
+    beta = fetcher._calculate_beta(yf_series.pct_change().dropna(), spy_series)
+    assert math.isfinite(beta)
+
+    # Also verify MacroIndicatorCalculator handles mixed tz-aware and tz-naive series directly
+    mixed_num = pd.Series(np.linspace(10.0, 12.0, 25), index=tz_dates)
+    profile = MacroIndicatorCalculator.compute_indicator_profile(
+        name="MIXED",
+        display_name="Mixed TZ",
+        ratio_tickers="A / B",
+        num_series=mixed_num,
+        denom_series=spy_series,
+    )
+    assert profile["trend_signal"] != "Insufficient Data"
+    assert math.isfinite(profile["current_value"])
+
+
+def test_spx_fallback_records_provenance_and_short_lookback_preserves_live_macros(monkeypatch):
+    """P2: Synthesizing SPX from SPY*10 records provenance, and lookback<5 keeps live macros."""
+    dates = pd.date_range("2026-01-01", periods=20, freq="B")
+    base = pd.Series(np.linspace(100.0, 110.0, 20), index=dates)
+
+    fetcher = MarketDataFetcher()
+    monkeypatch.setattr(
+        fetcher,
+        "fetch_series_from_api",
+        lambda sym, range_str="1y": None if sym == "^GSPC" else base,
+    )
+    monkeypatch.setattr(fetcher, "fetch_option_chain", lambda t, s, v: {**fetcher._generate_synthetic_option_chain(t, s, v), "source": "live_yahoo"})
+    monkeypatch.setattr(
+        fetcher,
+        "_fetch_practitioner_metrics",
+        lambda t: {"short_float_pct": None, "days_to_cover": None, "dark_pool_ratio_pct": None, "moc_imbalance": "Unavailable (No Live Feed)"},
+    )
+
+    _, info = fetcher.fetch_market_and_ticker_data("GOOG", lookback_days=3)
+    prov = info["data_provenance"]
+    assert "SPX" in prov["synthetic_benchmarks"]
+    assert prov["has_synthetic_data"] is True
+    # Live benchmarks fetched with >=5 bars must not be falsely overwritten as synthetic when lookback_days=3
+    assert "RSP" not in prov["synthetic_benchmarks"]
+    assert "GLD" not in prov["synthetic_benchmarks"]
+
+
+def test_decision_engine_handles_zero_spot_null_contracts_and_unknown_archetype():
+    """P1/P2: Zero spot and None contract fields must not crash; unknown archetype normalizes cleanly."""
+    ticker_info = {
+        "ticker": "ZERO",
+        "current_price": 0.0,
+        "historical_vol_30d": 0.0,
+        "archetype_key": "UNLISTED_TYPE",
+        "options_data": {
+            "source": "live_yahoo",
+            "selected_dte": 30,
+            "gamma_flip_strike": None,
+            "calls": [{"strike": 10.0, "mid": None, "lastPrice": 0.5, "delta": None, "volume": None, "openInterest": None}],
+            "puts": [{"strike": 10.0, "mid": None, "lastPrice": 0.5, "delta": None, "volume": None, "openInterest": None}],
+        },
+    }
+    decision = AlignmentDecisionEngine.evaluate(ticker_info, {})
+    assert decision["archetype_key"] == "MEGA_CAP_TECH"
+    assert decision["options_playbook"]["options_analytics"]["expected_move_pct"] == 0.0
+    assert decision["options_playbook"]["covered_call_matrix"]["balanced"]["yield_unassigned"] == 0.0
+    assert decision["options_playbook"]["cash_secured_put_matrix"]["balanced"]["discount_pct"] == 0.0
+
+
+def test_compute_all_indicators_validates_gdp_even_without_spx_and_skips_empty_series():
+    """P1: Invalid nominal_gdp must fail closed even when SPX/SPY are absent; empty series fall back."""
+    with pytest.raises(ValueError, match="nominal_gdp_trillions"):
+        MacroIndicatorCalculator.compute_all_indicators({}, nominal_gdp=-5.0)
+    with pytest.raises(ValueError, match="nominal_gdp_trillions"):
+        MacroIndicatorCalculator.compute_all_indicators({}, nominal_gdp=True)
+
+    dates = pd.date_range("2026-01-01", periods=20, freq="B")
+    spy = pd.Series([500.0] * 20, index=dates)
+    ndx = pd.Series([18000.0] * 20, index=dates)
+    indicators = MacroIndicatorCalculator.compute_all_indicators(
+        {"SPX": pd.Series([], dtype=float), "SPY": spy, "QQQ": pd.Series([], dtype=float), "NDX": ndx}
+    )
+    assert "SPX_GDP" in indicators
+    assert "NDX_SPX" in indicators
+
+
+def test_renderer_linux_gsettings_default_and_html_p1_p2_fixes(monkeypatch):
+    """P1/P2: Linux gsettings 'default' checks gtk-theme; low-price slider, CSS color, ARIA, and JS fixes."""
+    monkeypatch.delenv("GTK_THEME", raising=False)
+    monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/gsettings" if name == "gsettings" else None)
+
+    def _fake_run(cmd, **kwargs):
+        assert kwargs.get("encoding") == "utf-8"
+        key = cmd[-1]
+        res = MagicMock()
+        res.returncode = 0
+        res.stdout = "'default'\n" if key == "color-scheme" else "'Adwaita-dark'\n"
+        return res
+
+    monkeypatch.setattr("subprocess.run", _fake_run)
+    assert _detect_linux_theme() == "dark"
+
+    # Render HTML for a $0.50 stock with yfinance provenance, non-hex traffic_color, ITM fallback, and 0.0 percentile
+    ticker_info = {
+        "ticker": "PENNY",
+        "current_price": 0.50,
+        "change_pct": 0.0,
+        "last_trade_date": "2026-06-15",
+        "price_history": {"dates": ["2026-06-15"], "prices": [0.50], "ma50": [0.50], "ma200": [0.50]},
+        "options_data": {
+            "source": "live_yahoo",
+            "gamma_flip_strike": None,
+            "skew_25d": None,
+            "lottery_call_ratio": None,
+            "calls": [],
+            "puts": [],
+        },
+        "data_provenance": {"equity_source": "yfinance", "options_source": "live_yahoo", "synthetic_benchmarks": [], "has_synthetic_data": False},
+    }
+    indicators = {
+        "RSP_SPY": {
+            "id": "RSP_SPY",
+            "display_name": "Breadth",
+            "ratio_tickers": "RSP / SPY",
+            "current_value": 0.30,
+            "ma50": 0.32,
+            "diff_ma50_pct": -6.25,
+            "ma50_status": "Below (-6.25%)",
+            "slope_pct": -0.2,
+            "trend_signal": "Strong Falling",
+            "percentile_90d": 0.0,
+            "raw_sentiment_score": -2.0,
+            "market_meaning": "Narrow breadth",
+            "history": [0.35, 0.34, 0.33, 0.31, 0.30],
+            "history_dates": ["2026-06-09", "2026-06-10", "2026-06-11", "2026-06-12", "2026-06-15"],
+            "history_ma50": [0.33, 0.33, 0.32, 0.32, 0.32],
+        }
+    }
+    decision = AlignmentDecisionEngine.evaluate(ticker_info, indicators)
+    decision["unified_synthesis"]["traffic_color"] = "red; background:url(javascript:alert(1))"
+    decision["options_playbook"]["covered_call_matrix"] = {
+        "balanced": {"strike": 0.45, "mid": 0.06, "delta": 0.70, "theta": -0.01, "otm_pct": -10.0, "yield_unassigned": 12.0, "return_called_away": -2.0, "downside_protection": 12.0, "dte": 30}
+    }
+    decision["options_playbook"]["cash_secured_put_matrix"] = {
+        "balanced": {"strike": 0.55, "mid": 0.06, "delta": -0.70, "theta": -0.01, "otm_pct": -10.0, "collateral_required": 55.0, "net_cost_basis": 0.49, "discount_pct": 2.0, "annualized_roc": 10.0, "dte": 30}
+    }
+
+    html_out = DashboardRenderer.render_html(ticker_info, indicators, decision)
+    md_out = DashboardRenderer.render_markdown(ticker_info, indicators, decision)
+
+    # Low-price slider must have min < max (not min=1.0 > max=0.7)
+    assert 'id="priceSlider" min="0.35" max="0.65"' in html_out
+    # Non-hex CSS color rejected in inline style in favor of safe default
+    assert 'style="color: #D97706; border-color: #D97706;"' in html_out
+    assert 'style="color: red' not in html_out
+    # yfinance provenance reflected
+    assert "yfinance Historical Feed" in html_out
+    # No double signs (+- or --) on ITM fallback percentages
+    assert "+-10.0%" not in html_out and "--10.0%" not in html_out
+    assert "+-10.0%" not in md_out and "--10.0%" not in md_out
+    # ARIA tabs, safeNum (no falsy-0 clobbering), composed chain filters, and 3-way theme selector preserved
+    assert 'role="tablist"' in html_out
+    assert 'role="tab"' in html_out
+    assert 'aria-selected="true"' in html_out
+    assert "function safeNum(" in html_out
+    assert "function applyOptionChainFilters()" in html_out
+    assert 'id="theme-btn-light"' in html_out and 'id="theme-btn-dark"' in html_out and 'id="theme-btn-system"' in html_out
